@@ -103,7 +103,8 @@ function contextFields(context: HookContext) {
 const plugin = {
   id: "oc-kindergarten-bridge",
   name: "OC Kindergarten Bridge",
-  description: "Projects OpenClaw lifecycle hooks into Agent Event API v1.",
+  description:
+    "Projects OpenClaw lifecycle hooks into OC Kindergarten through static v1 or server-bound v2 identity.",
   register(api: OpenClawPluginApi) {
     const config = (api.pluginConfig ?? {}) as BridgeConfig;
     const endpoint = config.endpoint?.trim() || DEFAULT_ENDPOINT;
