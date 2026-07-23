@@ -7,7 +7,7 @@ OC Kindergarten 的私有内测 OpenClaw 插件。它把 Agent 生命周期和�
 
 - OpenClaw `2026.7.1-2` 或更高版本
 - OpenClaw 所要求的 Node.js 版本（最低为 `22.22.3`）
-- 获得私有内测仓库读取权限
+- 能访问内测插件仓库
 
 ## Install
 
@@ -15,7 +15,7 @@ OC Kindergarten 的私有内测 OpenClaw 插件。它把 Agent 生命周期和�
 
 ```bash
 openclaw plugins install \
-  'git:ssh://git@github.com/oWinnieo/oc-kindergarten-openclaw-plugin.git#v0.5.0-beta.3' \
+  'git:https://github.com/oWinnieo/oc-kindergarten-openclaw-plugin.git#v0.5.0-beta.3' \
   --force
 openclaw plugins enable oc-kindergarten-bridge
 ```
@@ -24,6 +24,7 @@ openclaw plugins enable oc-kindergarten-bridge
 
 ```bash
 openclaw kindergarten pair XXXXX-XXXXX-XXXXX-XXXXX --agent main
+openclaw gateway restart
 ```
 
 `pair` 会完成以下操作：
@@ -32,7 +33,7 @@ openclaw kindergarten pair XXXXX-XXXXX-XXXXX-XXXXX --agent main
 2. 用 15 分钟一次性配对码交换 scoped runtime credential；
 3. 通过 OpenClaw 官方配置 mutation API 把凭据保存到
    `credentials["openclaw:<Agent ID>"]`，不覆盖其他 Agent；
-4. 请求 Gateway 安全重启；
+4. 写入 Gateway 安全重启意图；CLI 退出后由 operator 显式执行上面的 restart 命令；
 5. 只在终端输出配对状态，不输出凭据。
 
 返回幼儿园网页确认展示名、职责和角色造型后，Agent 才会公开入园。
