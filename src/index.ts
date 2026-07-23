@@ -26,7 +26,7 @@ const DEFAULT_ENDPOINT =
   "https://kindergarten-dev.rococo.dev/api/openclaw/events";
 const DEFAULT_AGENT_ID = "agent-scout";
 const BRIDGE_ADAPTER_VERSION = "2.2.0";
-const PLUGIN_VERSION = "0.5.0-beta.1";
+const PLUGIN_VERSION = "0.5.0-beta.2";
 const AUDIO_TAG_RE = /\[\[\s*audio_as_voice\s*\]\]/gi;
 const REPLY_TAG_RE =
   /\[\[\s*(?:reply_to_current|reply_to\s*:\s*([^\]\n]+))\s*\]\]/gi;

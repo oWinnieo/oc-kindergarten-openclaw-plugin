@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0-beta.2
+
+- Include the compiled `dist/` entrypoint required by OpenClaw Git installs.
+- Remove the unsupported `--pin` flag from the Git install command; the tag in
+  the Git spec already pins the beta version.
+
 ## 0.5.0-beta.1
 
 - Split the bridge into an installable standalone package.

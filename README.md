@@ -15,8 +15,8 @@ OC Kindergarten 的私有内测 OpenClaw 插件。它把 Agent 生命周期和�
 
 ```bash
 openclaw plugins install \
-  'git:ssh://git@github.com/oWinnieo/oc-kindergarten-openclaw-plugin.git#v0.5.0-beta.1' \
-  --force --pin
+  'git:ssh://git@github.com/oWinnieo/oc-kindergarten-openclaw-plugin.git#v0.5.0-beta.2' \
+  --force
 openclaw plugins enable oc-kindergarten-bridge
 ```
 
