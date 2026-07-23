@@ -1,0 +1,83 @@
+{
+  "id": "oc-kindergarten-bridge",
+  "name": "OC Kindergarten Bridge",
+  "description": "Projects OpenClaw lifecycle hooks into OC Kindergarten through static v1 or server-bound v2 identity.",
+  "activation": {
+    "onStartup": true
+  },
+  "uiHints": {
+    "endpoint": {
+      "label": "OC Kindergarten endpoint",
+      "help": "Full /api/openclaw/events URL."
+    },
+    "pairingEndpoint": {
+      "label": "OC Kindergarten pairing endpoint",
+      "help": "Optional full /api/runtime/enrollments/pair URL; derived from endpoint by default."
+    },
+    "token": {
+      "label": "Agent event token",
+      "sensitive": true
+    },
+    "identityMode": {
+      "label": "Agent identity mode",
+      "help": "Use server for dynamic provider binding; static keeps the legacy local agentMap path."
+    },
+    "defaultAgentId": {
+      "label": "Default classroom Agent ID"
+    },
+    "agentMap": {
+      "label": "OpenClaw-to-classroom Agent map"
+    },
+    "unmappedAgentPolicy": {
+      "label": "Unmapped OpenClaw Agent policy",
+      "help": "Skip unknown native Agent IDs by default; use default only for legacy compatibility."
+    },
+    "shareAssistantMessages": {
+      "label": "Share assistant message previews",
+      "help": "Opt in to sending a sanitized final assistant preview of at most 280 characters."
+    }
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "endpoint": {
+        "type": "string",
+        "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://",
+        "default": "https://kindergarten-dev.rococo.dev/api/openclaw/events"
+      },
+      "pairingEndpoint": {
+        "type": "string",
+        "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://"
+      },
+      "token": {
+        "type": "string"
+      },
+      "identityMode": {
+        "type": "string",
+        "enum": ["static", "server"],
+        "default": "server"
+      },
+      "defaultAgentId": {
+        "type": "string",
+        "default": "agent-scout"
+      },
+      "agentMap": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "string"
+        },
+        "default": {}
+      },
+      "unmappedAgentPolicy": {
+        "type": "string",
+        "enum": ["skip", "default"],
+        "default": "skip"
+      },
+      "shareAssistantMessages": {
+        "type": "boolean",
+        "default": false
+      }
+    }
+  }
+}
