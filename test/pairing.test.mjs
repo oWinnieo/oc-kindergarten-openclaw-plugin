@@ -4,29 +4,28 @@ import test from "node:test";
 import plugin from "../dist/index.js";
 
 function commandHarness() {
-  let action;
-  const pairCommand = {
-    argument() {
-      return this;
-    },
-    requiredOption() {
-      return this;
-    },
-    option() {
-      return this;
-    },
-    description() {
-      return this;
-    },
-    action(handler) {
-      action = handler;
-      return this;
-    },
-  };
+  const actions = new Map();
   const rootCommand = {
     command(name) {
-      assert.equal(name, "pair");
-      return pairCommand;
+      assert.equal(["pair", "unpair"].includes(name), true);
+      return {
+        argument() {
+          return this;
+        },
+        requiredOption() {
+          return this;
+        },
+        option() {
+          return this;
+        },
+        description() {
+          return this;
+        },
+        action(handler) {
+          actions.set(name, handler);
+          return this;
+        },
+      };
     },
     description() {
       return this;
@@ -39,7 +38,7 @@ function commandHarness() {
         return rootCommand;
       },
     },
-    action: () => action,
+    action: (name = "pair") => actions.get(name),
   };
 }
 
@@ -86,7 +85,13 @@ test("pair exchanges the one-time code and persists the scoped credential", asyn
   try {
     plugin.register({
       pluginConfig: {},
+      config: {
+        agents: {
+          list: [{ id: "main", name: "Main Agent" }],
+        },
+      },
       logger: {
+        info() {},
         warn() {},
       },
       runtime: {
@@ -127,8 +132,14 @@ test("pair exchanges the one-time code and persists the scoped credential", asyn
   );
   assert.equal(requested.init.headers.authorization, undefined);
   assert.equal(
-    draft.plugins.entries["oc-kindergarten-bridge"].config.token,
+    draft.plugins.entries["oc-kindergarten-bridge"].config.credentials[
+      "openclaw:main"
+    ],
     issuedToken,
+  );
+  assert.equal(
+    draft.plugins.entries["oc-kindergarten-bridge"].config.token,
+    undefined,
   );
   assert.equal(
     draft.plugins.entries["oc-kindergarten-bridge"].config.identityMode,

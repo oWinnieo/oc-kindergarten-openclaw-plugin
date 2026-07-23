@@ -15,7 +15,7 @@ OC Kindergarten 的私有内测 OpenClaw 插件。它把 Agent 生命周期和�
 
 ```bash
 openclaw plugins install \
-  'git:ssh://git@github.com/oWinnieo/oc-kindergarten-openclaw-plugin.git#v0.5.0-beta.2' \
+  'git:ssh://git@github.com/oWinnieo/oc-kindergarten-openclaw-plugin.git#v0.5.0-beta.3' \
   --force
 openclaw plugins enable oc-kindergarten-bridge
 ```
@@ -30,11 +30,23 @@ openclaw kindergarten pair XXXXX-XXXXX-XXXXX-XXXXX --agent main
 
 1. 验证本地 OpenClaw Agent ID；
 2. 用 15 分钟一次性配对码交换 scoped runtime credential；
-3. 通过 OpenClaw 官方配置 mutation API 保存 endpoint、server identity 模式和凭据；
+3. 通过 OpenClaw 官方配置 mutation API 把凭据保存到
+   `credentials["openclaw:<Agent ID>"]`，不覆盖其他 Agent；
 4. 请求 Gateway 安全重启；
 5. 只在终端输出配对状态，不输出凭据。
 
 返回幼儿园网页确认展示名、职责和角色造型后，Agent 才会公开入园。
+
+同一 Gateway 可以继续为其他 Agent 配对。轮换某个 Agent 的配对码只更新该 Agent；如需在
+本地删除一个 Agent 的凭据而不影响其他 Agent：
+
+```bash
+openclaw kindergarten unpair --agent main
+```
+
+从 beta.2 升级时，插件会用原 scoped credential 对本机已配置 Agent 做身份探测，识别成功后
+原值迁移到对应 Agent 键并删除旧的单 `token` 字段。迁移不会输出或重新签发 secret。旧的
+非 scoped 全局 token 只保留给 legacy/internal producer，不会被当作外部 beta credential。
 
 ## Privacy
 

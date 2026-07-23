@@ -5,6 +5,7 @@ type BridgeConfig = {
   endpoint?: string;
   pairingEndpoint?: string;
   token?: string;
+  credentials?: Record<string, string>;
   identityMode?: "static" | "server";
   defaultAgentId?: string;
   agentMap?: Record<string, string>;
@@ -25,11 +26,22 @@ type HookContext = {
 const DEFAULT_ENDPOINT =
   "https://kindergarten-dev.rococo.dev/api/openclaw/events";
 const DEFAULT_AGENT_ID = "agent-scout";
-const BRIDGE_ADAPTER_VERSION = "2.2.0";
-const PLUGIN_VERSION = "0.5.0-beta.2";
+const BRIDGE_ADAPTER_VERSION = "2.3.0";
+const PLUGIN_VERSION = "0.5.0-beta.3";
+const PROVIDER = "openclaw";
+const SCOPED_TOKEN_RE = /^ockg_rt_[A-Za-z0-9_-]{43}$/;
 const AUDIO_TAG_RE = /\[\[\s*audio_as_voice\s*\]\]/gi;
 const REPLY_TAG_RE =
   /\[\[\s*(?:reply_to_current|reply_to\s*:\s*([^\]\n]+))\s*\]\]/gi;
+
+class HttpResponseError extends Error {
+  constructor(
+    readonly status: number,
+    responseText: string,
+  ) {
+    super(`HTTP ${status}: ${responseText}`);
+  }
+}
 
 function sanitizeOpenClawDisplayText(value: string): string {
   return value
@@ -92,6 +104,25 @@ function derivePairingEndpoint(endpoint: string): string {
   return new URL("/api/runtime/enrollments/pair", endpoint).toString();
 }
 
+function deriveDiscoveryEndpoint(endpoint: string): string {
+  return new URL("/api/runtime/agents/discover", endpoint).toString();
+}
+
+function credentialKey(nativeAgentId: string): string {
+  return `${PROVIDER}:${nativeAgentId}`;
+}
+
+function nativeAgentIdFromCredentialKey(key: string): string | undefined {
+  const prefix = `${PROVIDER}:`;
+  if (!key.startsWith(prefix)) return undefined;
+  const nativeAgentId = key.slice(prefix.length).trim();
+  return nativeAgentId || undefined;
+}
+
+function isScopedToken(token: string | undefined): token is string {
+  return Boolean(token && SCOPED_TOKEN_RE.test(token));
+}
+
 function contextFields(context: HookContext) {
   return {
     ...(context.runId ? { runId: context.runId } : {}),
@@ -110,7 +141,21 @@ const plugin = {
     const endpoint = config.endpoint?.trim() || DEFAULT_ENDPOINT;
     const pairingEndpoint =
       config.pairingEndpoint?.trim() || derivePairingEndpoint(endpoint);
-    const token = config.token?.trim();
+    const discoveryEndpoint = deriveDiscoveryEndpoint(endpoint);
+    const legacyToken = config.token?.trim();
+    const globalToken =
+      legacyToken && !isScopedToken(legacyToken) ? legacyToken : undefined;
+    const legacyScopedToken = isScopedToken(legacyToken)
+      ? legacyToken
+      : undefined;
+    const credentials = new Map(
+      Object.entries(config.credentials ?? {}).flatMap(([key, value]) => {
+        const token = value?.trim();
+        return nativeAgentIdFromCredentialKey(key) && isScopedToken(token)
+          ? [[key, token] as const]
+          : [];
+      }),
+    );
     const identityMode = config.identityMode ?? "server";
     const defaultAgentId = config.defaultAgentId?.trim() || DEFAULT_AGENT_ID;
     const agentMap = config.agentMap ?? {};
@@ -122,8 +167,10 @@ const plugin = {
     const seenNativeAgentIds = new Set<string>();
     const warnedUnmappedAgentIds = new Set<string>();
     const warnedPendingAgentIds = new Set<string>();
+    const warnedMissingCredentialAgentIds = new Set<string>();
     let bridgeSequence = 0;
     let deliveryQueue = Promise.resolve();
+    let legacyMigrationPromise: Promise<boolean> | undefined;
 
     const resolveClassroomAgentId = (
       context: HookContext,
@@ -179,6 +226,7 @@ const plugin = {
     const postTo = async (
       target: string,
       payload: Record<string, unknown>,
+      bearerToken?: string,
     ): Promise<Record<string, unknown>> => {
       let lastError: unknown;
       for (const delayMs of [0, 250, 750]) {
@@ -190,14 +238,16 @@ const plugin = {
             method: "POST",
             headers: {
               "content-type": "application/json",
-              ...(token ? { authorization: `Bearer ${token}` } : {}),
+              ...(bearerToken
+                ? { authorization: `Bearer ${bearerToken}` }
+                : {}),
             },
             body: JSON.stringify(payload),
             signal: controller.signal,
           });
           const responseText = await response.text();
           if (!response.ok) {
-            throw new Error(`HTTP ${response.status}: ${responseText}`);
+            throw new HttpResponseError(response.status, responseText);
           }
           if (!responseText) return {};
           try {
@@ -208,6 +258,15 @@ const plugin = {
           }
         } catch (error) {
           lastError = error;
+          if (
+            error instanceof HttpResponseError &&
+            error.status >= 400 &&
+            error.status < 500 &&
+            error.status !== 408 &&
+            error.status !== 429
+          ) {
+            throw error;
+          }
         } finally {
           clearTimeout(timeout);
         }
@@ -215,7 +274,122 @@ const plugin = {
       throw lastError instanceof Error ? lastError : new Error(String(lastError));
     };
 
-    const post = (payload: Record<string, unknown>) => postTo(endpoint, payload);
+    const configuredLocalNativeAgentIds = () =>
+      [
+        ...new Set(
+          (api.config.agents?.list ?? [])
+            .map((agent) => agent.id?.trim())
+            .filter((agentId): agentId is string => Boolean(agentId)),
+        ),
+      ];
+
+    const persistCredential = async (
+      nativeAgentId: string,
+      scopedToken: string,
+      options: {
+        restart: boolean;
+        removeLegacyScopedToken?: boolean;
+      },
+    ) => {
+      credentials.set(credentialKey(nativeAgentId), scopedToken);
+      await api.runtime.config.mutateConfigFile({
+        afterWrite: options.restart
+          ? {
+              mode: "restart",
+              reason: "OC Kindergarten runtime credential updated",
+            }
+          : {
+              mode: "none",
+              reason: "OC Kindergarten beta.2 credential migrated in memory",
+            },
+        mutate: (draft) => {
+          const plugins = (draft.plugins ??= {});
+          const entries = (plugins.entries ??= {});
+          const currentEntry = entries["oc-kindergarten-bridge"] ?? {};
+          const currentConfig = {
+            ...(currentEntry.config ?? {}),
+          } as BridgeConfig;
+          const nextCredentials = {
+            ...(currentConfig.credentials ?? {}),
+            [credentialKey(nativeAgentId)]: scopedToken,
+          };
+          if (
+            options.removeLegacyScopedToken &&
+            currentConfig.token?.trim() === legacyScopedToken
+          ) {
+            delete currentConfig.token;
+          }
+          entries["oc-kindergarten-bridge"] = {
+            ...currentEntry,
+            enabled: true,
+            config: {
+              ...currentConfig,
+              endpoint,
+              credentials: nextCredentials,
+              identityMode: "server",
+            },
+          };
+        },
+      });
+    };
+
+    const migrateLegacyScopedCredential = (): Promise<boolean> => {
+      if (legacyMigrationPromise) return legacyMigrationPromise;
+      legacyMigrationPromise = (async () => {
+        if (!legacyScopedToken) return true;
+        const existingEntry = [...credentials.entries()].find(
+          ([, scopedToken]) => scopedToken === legacyScopedToken,
+        );
+        if (existingEntry) {
+          const nativeAgentId = nativeAgentIdFromCredentialKey(existingEntry[0]);
+          if (!nativeAgentId) return false;
+          await persistCredential(nativeAgentId, legacyScopedToken, {
+            restart: false,
+            removeLegacyScopedToken: true,
+          });
+          return true;
+        }
+        for (const nativeAgentId of configuredLocalNativeAgentIds()) {
+          try {
+            await postTo(
+              discoveryEndpoint,
+              {
+                schemaVersion: 1,
+                provider: PROVIDER,
+                nativeAgentId,
+                runtimeInstanceId: gatewayInstanceId,
+                adapterVersion: `plugin-${PLUGIN_VERSION}-migration`,
+              },
+              legacyScopedToken,
+            );
+            await persistCredential(nativeAgentId, legacyScopedToken, {
+              restart: false,
+              removeLegacyScopedToken: true,
+            });
+            api.logger.info(
+              `OC Kindergarten migrated beta.2 credential for Agent: ${nativeAgentId}`,
+            );
+            return true;
+          } catch {
+            // A scoped credential is authorized only for its exact Agent.
+          }
+        }
+        api.logger.warn(
+          "OC Kindergarten could not map the beta.2 scoped credential to a configured Agent; the secret was preserved but will not be used as a fallback.",
+        );
+        return false;
+      })();
+      return legacyMigrationPromise;
+    };
+
+    const credentialForAgent = async (
+      nativeAgentId: string | undefined,
+    ): Promise<string | undefined> => {
+      if (identityMode !== "server") return globalToken;
+      if (!nativeAgentId) return undefined;
+      await migrateLegacyScopedCredential();
+      return credentials.get(credentialKey(nativeAgentId)) ?? globalToken;
+    };
 
     const enqueue = (
       payload: Record<string, unknown>,
@@ -223,7 +397,23 @@ const plugin = {
     ) => {
       deliveryQueue = deliveryQueue
         .then(async () => {
-          const response = await post(payload);
+          const bearerToken = await credentialForAgent(nativeAgentId);
+          if (!bearerToken) {
+            if (
+              nativeAgentId &&
+              !warnedMissingCredentialAgentIds.has(nativeAgentId)
+            ) {
+              warnedMissingCredentialAgentIds.add(nativeAgentId);
+              api.logger.warn(
+                `OC Kindergarten bridge skipped Agent without its own credential: ${nativeAgentId}`,
+              );
+            }
+            return;
+          }
+          const response = await postTo(endpoint, payload, bearerToken);
+          if (nativeAgentId) {
+            warnedMissingCredentialAgentIds.delete(nativeAgentId);
+          }
           if (
             nativeAgentId &&
             (response.ignored === "pending_binding" ||
@@ -319,7 +509,16 @@ const plugin = {
       [...new Set([defaultAgentId, ...Object.values(agentMap)].filter(Boolean))];
 
     const configuredNativeAgents = () =>
-      [...new Set([...Object.keys(agentMap), ...seenNativeAgentIds])];
+      [
+        ...new Set([
+          ...Object.keys(agentMap),
+          ...[...credentials.keys()].flatMap((key) => {
+            const nativeAgentId = nativeAgentIdFromCredentialKey(key);
+            return nativeAgentId ? [nativeAgentId] : [];
+          }),
+          ...seenNativeAgentIds,
+        ]),
+      ];
 
     api.registerCli(
       ({ program, config: openClawConfig }) => {
@@ -389,6 +588,7 @@ const plugin = {
               ...(color ? { color } : {}),
               ...(capabilities?.length ? { capabilities } : {}),
             };
+            await migrateLegacyScopedCredential();
             const response = await postTo(pairingEndpoint, {
               schemaVersion: 1,
               pairingCode,
@@ -414,31 +614,21 @@ const plugin = {
               typeof credential.token === "string"
                 ? credential.token.trim()
                 : "";
-            if (!/^ockg_rt_[A-Za-z0-9_-]{43}$/.test(issuedToken)) {
+            if (!SCOPED_TOKEN_RE.test(issuedToken)) {
               throw new Error(
                 "OC Kindergarten pairing response did not include a valid runtime credential",
               );
             }
-            await api.runtime.config.mutateConfigFile({
-              afterWrite: {
-                mode: "restart",
-                reason: "OC Kindergarten runtime credential updated",
-              },
-              mutate: (draft) => {
-                const plugins = (draft.plugins ??= {});
-                const entries = (plugins.entries ??= {});
-                const currentEntry = entries["oc-kindergarten-bridge"] ?? {};
-                entries["oc-kindergarten-bridge"] = {
-                  ...currentEntry,
-                  enabled: true,
-                  config: {
-                    ...(currentEntry.config ?? {}),
-                    endpoint,
-                    token: issuedToken,
-                    identityMode: "server",
-                  },
-                };
-              },
+            if (
+              pairing.provider !== PROVIDER ||
+              pairing.nativeAgentId !== nativeAgentId
+            ) {
+              throw new Error(
+                "OC Kindergarten pairing response identity did not match the requested Agent",
+              );
+            }
+            await persistCredential(nativeAgentId, issuedToken, {
+              restart: true,
             });
             console.log(
               JSON.stringify(
@@ -456,17 +646,78 @@ const plugin = {
               ),
             );
           });
+
+        kindergarten
+          .command("unpair")
+          .description(
+            "Remove one local Agent credential without affecting other Agents",
+          )
+          .requiredOption("--agent <native-agent-id>", "OpenClaw Agent ID")
+          .action(async (options) => {
+            const nativeAgentId = String(options.agent ?? "").trim();
+            if (!/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(nativeAgentId)) {
+              throw new Error("OpenClaw Agent ID format is invalid");
+            }
+            await migrateLegacyScopedCredential();
+            const key = credentialKey(nativeAgentId);
+            credentials.delete(key);
+            let credentialRemoved = false;
+            await api.runtime.config.mutateConfigFile({
+              afterWrite: {
+                mode: "restart",
+                reason: "OC Kindergarten runtime credential removed",
+              },
+              mutate: (draft) => {
+                const entries = draft.plugins?.entries;
+                if (!entries) return;
+                const currentEntry = entries["oc-kindergarten-bridge"];
+                if (!currentEntry?.config) return;
+                const currentConfig = {
+                  ...currentEntry.config,
+                } as BridgeConfig;
+                const nextCredentials = {
+                  ...(currentConfig.credentials ?? {}),
+                };
+                credentialRemoved = key in nextCredentials;
+                delete nextCredentials[key];
+                entries["oc-kindergarten-bridge"] = {
+                  ...currentEntry,
+                  config: {
+                    ...currentConfig,
+                    credentials: nextCredentials,
+                  },
+                };
+              },
+            });
+            console.log(
+              JSON.stringify(
+                {
+                  ok: true,
+                  provider: PROVIDER,
+                  nativeAgentId,
+                  credentialRemoved,
+                  next:
+                    "Archive or delete the Agent in OC Kindergarten separately if desired.",
+                },
+                null,
+                2,
+              ),
+            );
+          });
       },
       { commands: ["kindergarten"] },
     );
 
-    api.on("gateway_start", (event) => {
+    api.on("gateway_start", async (event) => {
+      if (identityMode === "server") {
+        await migrateLegacyScopedCredential();
+      }
       const identities =
         identityMode === "server"
           ? configuredNativeAgents()
           : configuredClassroomAgents();
       for (const identity of identities) {
-        void emit("gateway_start", {}, { port: event.port }, identity);
+        await emit("gateway_start", {}, { port: event.port }, identity);
       }
     });
 

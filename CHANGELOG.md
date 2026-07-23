@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0-beta.3
+
+- Store scoped runtime credentials by `provider:nativeAgentId`.
+- Select only the exact Agent credential for server-resolved lifecycle events.
+- Preserve isolated legacy/internal global-token compatibility.
+- Migrate the beta.2 single scoped token through authenticated identity probes
+  without printing or reissuing the secret.
+- Add `kindergarten unpair --agent <id>` for isolated local credential removal.
+
 ## 0.5.0-beta.2
 
 - Include the compiled `dist/` entrypoint required by OpenClaw Git installs.
