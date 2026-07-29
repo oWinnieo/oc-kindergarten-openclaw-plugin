@@ -7,7 +7,7 @@ function commandHarness() {
   const actions = new Map();
   const rootCommand = {
     command(name) {
-      assert.equal(["status", "pair", "unpair"].includes(name), true);
+      assert.equal(["status", "apply", "pair", "unpair"].includes(name), true);
       return {
         argument() {
           return this;
@@ -98,8 +98,20 @@ test("pair exchanges the one-time code and persists the scoped credential", asyn
         config: {
           async mutateConfigFile({ afterWrite, mutate }) {
             requestedRestart = afterWrite;
-            await mutate(draft);
-            return { nextConfig: draft };
+            const result = await mutate(draft);
+            return { nextConfig: draft, result };
+          },
+        },
+        system: {
+          async runCommandWithTimeout() {
+            return {
+              stdout: "",
+              stderr: "",
+              code: 0,
+              signal: null,
+              killed: false,
+              termination: "exit",
+            };
           },
         },
       },
@@ -157,7 +169,9 @@ test("pair exchanges the one-time code and persists the scoped credential", asyn
   assert.equal(output.join("\n").includes(issuedToken), false);
   assert.equal(output.join("\n").includes('"credentialStored": true'), true);
   assert.equal(
-    output.join("\n").includes('"restartCommand": "openclaw gateway restart"'),
+    output.join("\n").includes(
+      '"applyCommand": "openclaw kindergarten apply"',
+    ),
     true,
   );
   assert.equal(hooks.has("agent_end"), true);

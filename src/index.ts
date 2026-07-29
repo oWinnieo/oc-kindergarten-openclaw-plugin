@@ -12,9 +12,23 @@ type BridgeConfig = {
   unmappedAgentPolicy?: "skip" | "default";
   shareAssistantMessages?: boolean;
   gatewayActivation?: {
-    state?: "active" | "restart_required" | "unknown";
-    reason?: "credential_updated" | "credential_removed" | "gateway_started";
+    state?:
+      | "active"
+      | "applied"
+      | "restart_required"
+      | "restart_failed"
+      | "unknown";
+    reason?:
+      | "credential_updated"
+      | "credential_removed"
+      | "gateway_started"
+      | "gateway_restart_failed";
     updatedAt?: string;
+    lastFailure?: {
+      stage?: "restart_command" | "readiness_probe";
+      code?: "command_failed" | "timeout" | "unavailable";
+      updatedAt?: string;
+    };
   };
 };
 
@@ -34,6 +48,8 @@ const DEFAULT_AGENT_ID = "agent-scout";
 const BRIDGE_ADAPTER_VERSION = "2.3.0";
 const PLUGIN_VERSION = "0.5.0-beta.4";
 const PROVIDER = "openclaw";
+const GATEWAY_APPLY_COMMAND = "openclaw kindergarten apply";
+const GATEWAY_RESTART_COMMAND = "openclaw gateway restart";
 const SCOPED_TOKEN_RE = /^ockg_rt_[A-Za-z0-9_-]{43}$/;
 const AUDIO_TAG_RE = /\[\[\s*audio_as_voice\s*\]\]/gi;
 const REPLY_TAG_RE =
@@ -163,9 +179,9 @@ function gatewayActivationState(
   config: BridgeConfig,
 ): GatewayActivationState {
   const state = config.gatewayActivation?.state;
-  return state === "active" || state === "restart_required"
-    ? state
-    : "unknown";
+  if (state === "active" || state === "applied") return "applied";
+  if (state === "restart_required" || state === "restart_failed") return state;
+  return "unknown";
 }
 
 function credentialStatusSnapshot(
@@ -189,6 +205,16 @@ function credentialStatusSnapshot(
     ]),
   ].sort((first, second) => first.localeCompare(second));
   const activation = gatewayActivationState(config);
+  const restartRequired =
+    activation === "restart_required" || activation === "restart_failed";
+  const next =
+    activation === "applied"
+      ? "The running Gateway has loaded the persisted configuration."
+      : activation === "restart_failed"
+        ? `Retry: ${GATEWAY_APPLY_COMMAND}`
+        : activation === "restart_required"
+          ? `Run: ${GATEWAY_APPLY_COMMAND}`
+          : `Activation is unknown; run: ${GATEWAY_APPLY_COMMAND}`;
   return {
     schemaVersion: 1,
     pluginVersion: PLUGIN_VERSION,
@@ -200,11 +226,25 @@ function credentialStatusSnapshot(
       ...(config.gatewayActivation?.updatedAt
         ? { updatedAt: config.gatewayActivation.updatedAt }
         : {}),
-      restartRequired: activation !== "active",
-      next:
-        activation === "active"
-          ? "No Gateway restart is pending."
-          : "Run: openclaw gateway restart",
+      ...(activation === "restart_failed" &&
+      config.gatewayActivation?.lastFailure
+        ? {
+            lastFailure: {
+              ...(config.gatewayActivation.lastFailure.stage
+                ? { stage: config.gatewayActivation.lastFailure.stage }
+                : {}),
+              ...(config.gatewayActivation.lastFailure.code
+                ? { code: config.gatewayActivation.lastFailure.code }
+                : {}),
+              ...(config.gatewayActivation.lastFailure.updatedAt
+                ? { updatedAt: config.gatewayActivation.lastFailure.updatedAt }
+                : {}),
+            },
+          }
+        : {}),
+      configurationWritten: true,
+      restartRequired,
+      next,
     },
     credentials: allAgentIds.map((nativeAgentId) => ({
       provider: PROVIDER,
@@ -234,9 +274,14 @@ function printCredentialStatus(
     return;
   }
   console.log("OC Kindergarten credential status");
+  console.log("Configuration: written");
   console.log(
     `Gateway: ${snapshot.gatewayActivation.state}${
-      snapshot.gatewayActivation.restartRequired ? " (restart required)" : ""
+      snapshot.gatewayActivation.state === "restart_failed"
+        ? " (last restart attempt failed)"
+        : snapshot.gatewayActivation.restartRequired
+          ? " (restart required)"
+          : ""
     }`,
   );
   for (const credential of snapshot.credentials) {
@@ -433,7 +478,7 @@ const plugin = {
       const nextGatewayActivation = {
         state: options.restart
           ? ("restart_required" as const)
-          : ("active" as const),
+          : ("applied" as const),
         reason: "credential_updated" as const,
         updatedAt: new Date().toISOString(),
       };
@@ -529,10 +574,10 @@ const plugin = {
       return legacyMigrationPromise;
     };
 
-    const markGatewayActive = async () => {
-      if (currentGatewayActivation === "active") return;
+    const markGatewayApplied = async () => {
+      if (currentGatewayActivation === "applied") return;
       const nextGatewayActivation = {
-        state: "active" as const,
+        state: "applied" as const,
         reason: "gateway_started" as const,
         updatedAt: new Date().toISOString(),
       };
@@ -558,7 +603,163 @@ const plugin = {
           };
         },
       });
-      currentGatewayActivation = "active";
+      currentGatewayActivation = "applied";
+    };
+
+    const markGatewayRestartFailed = async (
+      stage: "restart_command" | "readiness_probe",
+      code: "command_failed" | "timeout" | "unavailable",
+    ) => {
+      const updatedAt = new Date().toISOString();
+      let appliedStateWonRace = false;
+      await api.runtime.config.mutateConfigFile({
+        afterWrite: {
+          mode: "none",
+          reason: "OC Kindergarten Gateway restart failure recorded",
+        },
+        mutate: (draft) => {
+          const plugins = (draft.plugins ??= {});
+          const entries = (plugins.entries ??= {});
+          const currentEntry = entries["oc-kindergarten-bridge"] ?? {};
+          const currentConfig = {
+            ...(currentEntry.config ?? {}),
+          } as BridgeConfig;
+          if (gatewayActivationState(currentConfig) === "applied") {
+            appliedStateWonRace = true;
+            return;
+          }
+          entries["oc-kindergarten-bridge"] = {
+            ...currentEntry,
+            enabled: true,
+            config: {
+              ...currentConfig,
+              gatewayActivation: {
+                state: "restart_failed",
+                reason: "gateway_restart_failed",
+                updatedAt,
+                lastFailure: {
+                  stage,
+                  code,
+                  updatedAt,
+                },
+              },
+            },
+          };
+        },
+      });
+      currentGatewayActivation = appliedStateWonRace
+        ? "applied"
+        : "restart_failed";
+    };
+
+    const gatewayCommandFailureCode = (result: {
+      termination?: string;
+      code?: number | null;
+    }): "command_failed" | "timeout" =>
+      result.termination === "timeout" ||
+      result.termination === "no-output-timeout"
+        ? "timeout"
+        : "command_failed";
+
+    const runGatewayApply = async () => {
+      let restartResult;
+      try {
+        restartResult = await api.runtime.system.runCommandWithTimeout(
+          ["openclaw", "gateway", "restart"],
+          {
+            timeoutMs: 45_000,
+            maxOutputBytes: 4_096,
+            maxPreservedOutputLines: 0,
+            killProcessTree: true,
+          },
+        );
+      } catch {
+        await markGatewayRestartFailed("restart_command", "unavailable");
+        return {
+          ok: false,
+          gatewayActivation: "restart_failed" as const,
+          failure: {
+            stage: "restart_command" as const,
+            code: "unavailable" as const,
+          },
+          retryCommand: GATEWAY_APPLY_COMMAND,
+          fallbackCommand: GATEWAY_RESTART_COMMAND,
+          secretsRedacted: true,
+        };
+      }
+      if (restartResult.code !== 0) {
+        const code = gatewayCommandFailureCode(restartResult);
+        await markGatewayRestartFailed("restart_command", code);
+        return {
+          ok: false,
+          gatewayActivation: "restart_failed" as const,
+          failure: {
+            stage: "restart_command" as const,
+            code,
+          },
+          retryCommand: GATEWAY_APPLY_COMMAND,
+          fallbackCommand: GATEWAY_RESTART_COMMAND,
+          secretsRedacted: true,
+        };
+      }
+
+      let readinessFailure:
+        | "command_failed"
+        | "timeout"
+        | "unavailable" = "command_failed";
+      for (const delayMs of [0, 500, 1_500]) {
+        if (delayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+        try {
+          const statusResult =
+            await api.runtime.system.runCommandWithTimeout(
+              [
+                "openclaw",
+                "gateway",
+                "status",
+                "--deep",
+                "--require-rpc",
+                "--json",
+              ],
+              {
+                timeoutMs: 12_000,
+                maxOutputBytes: 4_096,
+                maxPreservedOutputLines: 0,
+                killProcessTree: true,
+              },
+            );
+          if (statusResult.code === 0) {
+            await markGatewayApplied();
+            return {
+              ok: true,
+              configuration: "written" as const,
+              gatewayActivation: "applied" as const,
+              restartAttempted: true,
+              readinessVerified: true,
+              secretsRedacted: true,
+            };
+          }
+          readinessFailure = gatewayCommandFailureCode(statusResult);
+        } catch {
+          readinessFailure = "unavailable";
+        }
+      }
+      await markGatewayRestartFailed(
+        "readiness_probe",
+        readinessFailure,
+      );
+      return {
+        ok: false,
+        gatewayActivation: "restart_failed" as const,
+        failure: {
+          stage: "readiness_probe" as const,
+          code: readinessFailure,
+        },
+        retryCommand: GATEWAY_APPLY_COMMAND,
+        fallbackCommand: GATEWAY_RESTART_COMMAND,
+        secretsRedacted: true,
+      };
     };
 
     const credentialForAgent = async (
@@ -731,6 +932,37 @@ const plugin = {
           });
 
         kindergarten
+          .command("apply")
+          .description(
+            "Restart the Gateway, verify RPC readiness, and record a non-secret activation result",
+          )
+          .option("--json", "Print machine-readable redacted JSON")
+          .action(async (options) => {
+            const result = await runGatewayApply();
+            if (options.json === true) {
+              console.log(JSON.stringify(result, null, 2));
+              return;
+            }
+            if (result.ok) {
+              console.log("Configuration: written");
+              console.log("Gateway: applied");
+              console.log("Gateway RPC readiness: verified");
+              console.log("Secrets: redacted");
+              return;
+            }
+            console.log("Configuration: written");
+            console.log("Gateway: restart_failed");
+            const failure = result.failure ?? {
+              stage: "readiness_probe",
+              code: "unavailable",
+            };
+            console.log(`Failure: ${failure.stage}/${failure.code}`);
+            console.log(`Retry: ${result.retryCommand}`);
+            console.log(`Fallback: ${result.fallbackCommand}`);
+            console.log("Secrets: redacted");
+          });
+
+        kindergarten
           .command("pair")
           .description("Pair one local OpenClaw Agent with a parent enrollment")
           .argument("<pairing-code>", "One-time code shown by OC Kindergarten")
@@ -843,10 +1075,13 @@ const plugin = {
                   provider: pairing.provider,
                   nativeAgentId: pairing.nativeAgentId,
                   credentialStored: true,
+                  configuration: "written",
                   gatewayActivation: "restart_required",
-                  restartCommand: "openclaw gateway restart",
+                  applyCommand: GATEWAY_APPLY_COMMAND,
+                  fallbackRestartCommand: GATEWAY_RESTART_COMMAND,
                   next:
-                    "Run the restart command, then return to OC Kindergarten and confirm the Agent profile.",
+                    "Run the apply command, then return to OC Kindergarten and confirm the Agent profile.",
+                  secretsRedacted: true,
                 },
                 null,
                 2,
@@ -910,10 +1145,13 @@ const plugin = {
                   provider: PROVIDER,
                   nativeAgentId,
                   credentialRemoved,
+                  configuration: "written",
                   gatewayActivation: "restart_required",
-                  restartCommand: "openclaw gateway restart",
+                  applyCommand: GATEWAY_APPLY_COMMAND,
+                  fallbackRestartCommand: GATEWAY_RESTART_COMMAND,
                   next:
-                    "Run the restart command, then archive or delete the Agent in OC Kindergarten separately if desired.",
+                    "Run the apply command, then archive or delete the Agent in OC Kindergarten separately if desired.",
+                  secretsRedacted: true,
                 },
                 null,
                 2,
@@ -928,7 +1166,7 @@ const plugin = {
       if (identityMode === "server") {
         await migrateLegacyScopedCredential();
       }
-      await markGatewayActive();
+      await markGatewayApplied();
       const identities =
         identityMode === "server"
           ? configuredNativeAgents()

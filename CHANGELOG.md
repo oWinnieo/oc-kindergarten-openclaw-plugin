@@ -4,9 +4,13 @@
 
 - Add `kindergarten status [--json]` with fully redacted per-Agent credential
   presence and Gateway activation state.
-- Persist `restart_required` after pair/unpair and mark the configuration
-  `active` only after the Gateway actually starts.
-- Return an explicit restart command after credential changes.
+- Persist `restart_required` after pair/unpair and distinguish configuration
+  writes from the running Gateway's `applied` state.
+- Add `kindergarten apply [--json]` to restart the Gateway, verify deep RPC
+  readiness, record redacted `restart_failed` summaries, and support safe retry.
+- Keep backward compatibility with the previous persisted `active` value while
+  reporting the clearer `applied | restart_required | restart_failed | unknown`
+  operator states.
 - Classify HTTP and network failures without printing response bodies, headers,
   credentials, hashes, or internal stack details.
 

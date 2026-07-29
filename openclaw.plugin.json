@@ -105,15 +105,44 @@
         "properties": {
           "state": {
             "type": "string",
-            "enum": ["active", "restart_required", "unknown"]
+            "enum": [
+              "active",
+              "applied",
+              "restart_required",
+              "restart_failed",
+              "unknown"
+            ]
           },
           "reason": {
             "type": "string",
-            "enum": ["credential_updated", "credential_removed", "gateway_started"]
+            "enum": [
+              "credential_updated",
+              "credential_removed",
+              "gateway_started",
+              "gateway_restart_failed"
+            ]
           },
           "updatedAt": {
             "type": "string",
             "format": "date-time"
+          },
+          "lastFailure": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "stage": {
+                "type": "string",
+                "enum": ["restart_command", "readiness_probe"]
+              },
+              "code": {
+                "type": "string",
+                "enum": ["command_failed", "timeout", "unavailable"]
+              },
+              "updatedAt": {
+                "type": "string",
+                "format": "date-time"
+              }
+            }
           }
         }
       }

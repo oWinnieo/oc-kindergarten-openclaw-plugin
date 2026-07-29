@@ -24,7 +24,7 @@ openclaw plugins enable oc-kindergarten-bridge
 
 ```bash
 openclaw kindergarten pair XXXXX-XXXXX-XXXXX-XXXXX --agent main
-openclaw gateway restart
+openclaw kindergarten apply
 openclaw kindergarten status
 ```
 
@@ -34,7 +34,7 @@ openclaw kindergarten status
 2. 用 15 分钟一次性配对码交换 scoped runtime credential；
 3. 通过 OpenClaw 官方配置 mutation API 把凭据保存到
    `credentials["openclaw:<Agent ID>"]`，不覆盖其他 Agent；
-4. 写入 Gateway 安全重启意图；CLI 退出后由 operator 显式执行上面的 restart 命令；
+4. 写入 Gateway 安全重启意图；CLI 退出后由 operator 显式执行上面的 apply 命令；
 5. 只在终端输出配对状态，不输出凭据。
 
 返回幼儿园网页确认展示名、职责和角色造型后，Agent 才会公开入园。
@@ -44,7 +44,7 @@ openclaw kindergarten status
 
 ```bash
 openclaw kindergarten unpair --agent main
-openclaw gateway restart
+openclaw kindergarten apply
 ```
 
 开发中的 beta.4 增加非敏感状态检查：
@@ -52,12 +52,26 @@ openclaw gateway restart
 ```bash
 openclaw kindergarten status
 openclaw kindergarten status --json
+openclaw kindergarten apply
+openclaw kindergarten apply --json
 ```
 
 它只输出 `provider + nativeAgentId`、`present | missing`、配置来源和
-`active | restart_required | unknown`，不会输出 credential、hash、配对码、完整配置或可逆
-指纹。pair/unpair 后必须按输出执行 `openclaw gateway restart`；Gateway 真正启动后状态才会
-变为 `active`。
+`applied | restart_required | restart_failed | unknown`，不会输出 credential、hash、配对码、
+完整配置或可逆指纹。旧版配置中的 `active` 会按 `applied` 读取。
+
+pair/unpair 成功只表示配置已经持久化，状态为 `restart_required`。随后执行
+`openclaw kindergarten apply`，插件会调用 Gateway restart，并使用
+`gateway status --deep --require-rpc --json` 验证新的 Gateway 已恢复：
+
+- restart 与 RPC 检查都成功：`applied`；
+- restart 命令失败或 Gateway 未恢复：`restart_failed`；
+- 没有足够证据判断当前进程是否加载了配置：`unknown`。
+
+`restart_failed` 只记录 `restart_command | readiness_probe` 和
+`command_failed | timeout | unavailable` 这类非敏感摘要。重新执行 apply 可安全重试；不会
+覆盖或删除任何 Agent credential。必要时仍可手工执行 `openclaw gateway restart`，下一次
+Gateway 启动后插件会把状态更新为 `applied`。
 
 从 beta.2 升级时，插件会用原 scoped credential 对本机已配置 Agent 做身份探测，识别成功后
 原值迁移到对应 Agent 键并删除旧的单 `token` 字段。迁移不会输出或重新签发 secret。旧的

@@ -53,6 +53,14 @@ function createHarness({
   pluginConfig,
   agents = ["main", "second"],
   draftConfig = structuredClone(pluginConfig),
+  runCommand = async () => ({
+    stdout: "",
+    stderr: "",
+    code: 0,
+    signal: null,
+    killed: false,
+    termination: "exit",
+  }),
 }) {
   const commands = commandHarness();
   const hooks = new Map();
@@ -91,9 +99,12 @@ function createHarness({
       config: {
         async mutateConfigFile({ afterWrite, mutate }) {
           afterWrites.push(afterWrite);
-          await mutate(draft);
-          return { nextConfig: draft };
+          const result = await mutate(draft);
+          return { nextConfig: draft, result };
         },
+      },
+      system: {
+        runCommandWithTimeout: runCommand,
       },
     },
     registerCli(register) {
@@ -258,7 +269,7 @@ test("status reports redacted per-Agent presence and restart state", () => {
   assert.equal("token" in snapshot, false);
 });
 
-test("Gateway start changes restart_required to active without requesting another restart", async () => {
+test("Gateway start changes restart_required to applied without requesting another restart", async () => {
   const harness = createHarness({
     pluginConfig: {
       credentials: {
@@ -282,7 +293,7 @@ test("Gateway start changes restart_required to active without requesting anothe
     globalThis.fetch = originalFetch;
   }
 
-  assert.equal(bridgeConfig(harness).gatewayActivation.state, "active");
+  assert.equal(bridgeConfig(harness).gatewayActivation.state, "applied");
   assert.equal(
     harness.afterWrites.some(
       ({ mode, reason }) =>
@@ -295,6 +306,166 @@ test("Gateway start changes restart_required to active without requesting anothe
     harness.afterWrites.some(({ mode }) => mode === "restart"),
     false,
   );
+});
+
+test("apply restarts the Gateway, verifies readiness, and reports applied without secrets", async () => {
+  const calls = [];
+  const harness = createHarness({
+    pluginConfig: {
+      credentials: {
+        "openclaw:main": tokenA,
+      },
+      gatewayActivation: {
+        state: "restart_required",
+        reason: "credential_updated",
+        updatedAt: "2026-07-29T08:00:00.000Z",
+      },
+    },
+    agents: ["main"],
+    runCommand: async (argv) => {
+      calls.push(argv);
+      return {
+        stdout: `ignored ${tokenA}`,
+        stderr: "",
+        code: 0,
+        signal: null,
+        killed: false,
+        termination: "exit",
+      };
+    },
+  });
+  const originalLog = console.log;
+  const output = [];
+  console.log = (value) => output.push(String(value));
+
+  try {
+    await harness.actions.action("apply")({ json: true });
+  } finally {
+    console.log = originalLog;
+  }
+
+  assert.deepEqual(calls, [
+    ["openclaw", "gateway", "restart"],
+    [
+      "openclaw",
+      "gateway",
+      "status",
+      "--deep",
+      "--require-rpc",
+      "--json",
+    ],
+  ]);
+  assert.equal(bridgeConfig(harness).gatewayActivation.state, "applied");
+  const rendered = output.join("\n");
+  const result = JSON.parse(rendered);
+  assert.equal(result.gatewayActivation, "applied");
+  assert.equal(result.readinessVerified, true);
+  assert.equal(result.secretsRedacted, true);
+  assert.equal(rendered.includes(tokenA), false);
+});
+
+test("apply records a redacted restart_failed result that can be retried safely", async () => {
+  const leakedOutput = `gateway debug credential=${tokenB}`;
+  const harness = createHarness({
+    pluginConfig: {
+      credentials: {
+        "openclaw:main": tokenA,
+        "openclaw:second": tokenB,
+      },
+      gatewayActivation: {
+        state: "restart_required",
+        reason: "credential_removed",
+        updatedAt: "2026-07-29T08:00:00.000Z",
+      },
+    },
+    runCommand: async () => ({
+      stdout: leakedOutput,
+      stderr: leakedOutput,
+      code: 1,
+      signal: null,
+      killed: false,
+      termination: "exit",
+    }),
+  });
+  const originalLog = console.log;
+  const output = [];
+  console.log = (value) => output.push(String(value));
+
+  try {
+    await harness.actions.action("apply")({ json: true });
+  } finally {
+    console.log = originalLog;
+  }
+
+  const activation = bridgeConfig(harness).gatewayActivation;
+  assert.equal(activation.state, "restart_failed");
+  assert.equal(activation.reason, "gateway_restart_failed");
+  assert.equal(activation.lastFailure.stage, "restart_command");
+  assert.equal(activation.lastFailure.code, "command_failed");
+  assert.deepEqual(bridgeConfig(harness).credentials, {
+    "openclaw:main": tokenA,
+    "openclaw:second": tokenB,
+  });
+  const rendered = output.join("\n");
+  const result = JSON.parse(rendered);
+  assert.equal(result.ok, false);
+  assert.equal(result.retryCommand, "openclaw kindergarten apply");
+  assert.equal(result.secretsRedacted, true);
+  assert.equal(
+    [tokenA, tokenB, leakedOutput].some((secret) =>
+      rendered.includes(secret),
+    ),
+    false,
+  );
+});
+
+test("apply safely retries a previous restart_failed state and preserves all credentials", async () => {
+  const calls = [];
+  const harness = createHarness({
+    pluginConfig: {
+      credentials: {
+        "openclaw:main": tokenA,
+        "openclaw:second": tokenB,
+      },
+      gatewayActivation: {
+        state: "restart_failed",
+        reason: "gateway_restart_failed",
+        updatedAt: "2026-07-29T08:00:00.000Z",
+        lastFailure: {
+          stage: "readiness_probe",
+          code: "timeout",
+          updatedAt: "2026-07-29T08:00:00.000Z",
+        },
+      },
+    },
+    runCommand: async (argv) => {
+      calls.push(argv);
+      return {
+        stdout: "",
+        stderr: "",
+        code: 0,
+        signal: null,
+        killed: false,
+        termination: "exit",
+      };
+    },
+  });
+  const originalLog = console.log;
+  console.log = () => {};
+
+  try {
+    await harness.actions.action("apply")({ json: true });
+  } finally {
+    console.log = originalLog;
+  }
+
+  assert.equal(calls.length, 2);
+  assert.equal(bridgeConfig(harness).gatewayActivation.state, "applied");
+  assert.equal(bridgeConfig(harness).gatewayActivation.lastFailure, undefined);
+  assert.deepEqual(bridgeConfig(harness).credentials, {
+    "openclaw:main": tokenA,
+    "openclaw:second": tokenB,
+  });
 });
 
 test("HTTP failures are classified without exposing response bodies", async () => {
@@ -321,6 +492,83 @@ test("HTTP failures are classified without exposing response bodies", async () =
     globalThis.fetch = originalFetch;
   }
 });
+
+for (const [status, expected] of [
+  [404, "enrollment or Agent binding was not found"],
+  [409, "enrollment or binding state changed"],
+]) {
+  test(`HTTP ${status} is classified without retrying or exposing the response body`, async () => {
+    const harness = createHarness({
+      pluginConfig: {},
+      agents: ["main"],
+    });
+    const leakedBody = `server-debug credential=${tokenA}`;
+    const originalFetch = globalThis.fetch;
+    let attempts = 0;
+    globalThis.fetch = async () => {
+      attempts += 1;
+      return new Response(leakedBody, { status });
+    };
+
+    try {
+      const pair = harness.actions.action("pair");
+      await assert.rejects(
+        () => pair("PAIR-MAIN", { agent: "main" }),
+        (error) => {
+          assert.equal(error.message.includes(`HTTP ${status}`), true);
+          assert.equal(error.message.includes(expected), true);
+          assert.equal(error.message.includes(leakedBody), false);
+          assert.equal(error.message.includes(tokenA), false);
+          return true;
+        },
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    assert.equal(attempts, 1);
+  });
+}
+
+for (const [name, failure, expected] of [
+  [
+    "timeout",
+    Object.assign(new Error(`timeout ${tokenA}`), { name: "AbortError" }),
+    "request timed out",
+  ],
+  [
+    "network",
+    new Error(`DNS or TLS failure ${tokenA}`),
+    "network request failed",
+  ],
+]) {
+  test(`${name} failures retry three times and return only safe recovery guidance`, async () => {
+    const harness = createHarness({
+      pluginConfig: {},
+      agents: ["main"],
+    });
+    const originalFetch = globalThis.fetch;
+    let attempts = 0;
+    globalThis.fetch = async () => {
+      attempts += 1;
+      throw failure;
+    };
+
+    try {
+      const pair = harness.actions.action("pair");
+      await assert.rejects(
+        () => pair("PAIR-MAIN", { agent: "main" }),
+        (error) => {
+          assert.equal(error.message.includes(expected), true);
+          assert.equal(error.message.includes(tokenA), false);
+          return true;
+        },
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    assert.equal(attempts, 3);
+  });
+}
 
 test("lifecycle events use exact credentials and one revoked Agent does not block another", async () => {
   const harness = createHarness({
