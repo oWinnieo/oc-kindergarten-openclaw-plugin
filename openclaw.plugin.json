@@ -41,6 +41,10 @@
     "shareAssistantMessages": {
       "label": "Share assistant message previews",
       "help": "Opt in to sending a sanitized final assistant preview of at most 280 characters."
+    },
+    "gatewayActivation": {
+      "label": "Gateway activation state",
+      "help": "Managed by the plugin; contains only non-secret restart status metadata."
     }
   },
   "configSchema": {
@@ -94,6 +98,24 @@
       "shareAssistantMessages": {
         "type": "boolean",
         "default": false
+      },
+      "gatewayActivation": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": ["active", "restart_required", "unknown"]
+          },
+          "reason": {
+            "type": "string",
+            "enum": ["credential_updated", "credential_removed", "gateway_started"]
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
       }
     }
   }

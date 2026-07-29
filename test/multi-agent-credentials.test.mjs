@@ -191,12 +191,135 @@ test("pairing, rotation, and unpair update only the selected Agent", async () =>
   });
   assert.equal(bridgeConfig(harness).token, legacyGlobalToken);
   assert.equal(
+    bridgeConfig(harness).gatewayActivation.state,
+    "restart_required",
+  );
+  assert.equal(
     output.join("\n").includes(tokenA) ||
       output.join("\n").includes(tokenB) ||
       output.join("\n").includes(tokenC) ||
       output.join("\n").includes(tokenD),
     false,
   );
+});
+
+test("status reports redacted per-Agent presence and restart state", () => {
+  const legacyGlobalToken = "legacy-internal-global-token";
+  const harness = createHarness({
+    pluginConfig: {
+      token: legacyGlobalToken,
+      credentials: {
+        "openclaw:main": tokenA,
+        "openclaw:removed-agent": tokenB,
+      },
+      gatewayActivation: {
+        state: "restart_required",
+        reason: "credential_updated",
+        updatedAt: "2026-07-29T08:00:00.000Z",
+      },
+    },
+    agents: ["main", "second"],
+  });
+  const originalLog = console.log;
+  const output = [];
+  console.log = (value) => output.push(String(value));
+
+  try {
+    const status = harness.actions.action("status");
+    status({ json: true });
+  } finally {
+    console.log = originalLog;
+  }
+
+  const rendered = output.join("\n");
+  const snapshot = JSON.parse(rendered);
+  assert.equal(snapshot.gatewayActivation.state, "restart_required");
+  assert.equal(snapshot.gatewayActivation.restartRequired, true);
+  assert.deepEqual(
+    snapshot.credentials.map((credential) => [
+      credential.nativeAgentId,
+      credential.presence,
+      credential.configuredAgent,
+    ]),
+    [
+      ["main", "present", true],
+      ["removed-agent", "present", false],
+      ["second", "missing", true],
+    ],
+  );
+  assert.equal(snapshot.legacy.globalCompatibility, true);
+  assert.equal(snapshot.secretsRedacted, true);
+  assert.equal(
+    [tokenA, tokenB, legacyGlobalToken].some((secret) =>
+      rendered.includes(secret),
+    ),
+    false,
+  );
+  assert.equal("token" in snapshot, false);
+});
+
+test("Gateway start changes restart_required to active without requesting another restart", async () => {
+  const harness = createHarness({
+    pluginConfig: {
+      credentials: {
+        "openclaw:main": tokenA,
+      },
+      gatewayActivation: {
+        state: "restart_required",
+        reason: "credential_updated",
+        updatedAt: "2026-07-29T08:00:00.000Z",
+      },
+    },
+    agents: ["main"],
+  });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify({ ok: true }), { status: 202 });
+
+  try {
+    await harness.hooks.get("gateway_start")({ port: 18789 });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.equal(bridgeConfig(harness).gatewayActivation.state, "active");
+  assert.equal(
+    harness.afterWrites.some(
+      ({ mode, reason }) =>
+        mode === "none" &&
+        reason === "OC Kindergarten Gateway activation confirmed",
+    ),
+    true,
+  );
+  assert.equal(
+    harness.afterWrites.some(({ mode }) => mode === "restart"),
+    false,
+  );
+});
+
+test("HTTP failures are classified without exposing response bodies", async () => {
+  const harness = createHarness({
+    pluginConfig: {},
+    agents: ["main"],
+  });
+  const leakedBody = `server-debug credential=${tokenA}`;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(leakedBody, { status: 401 });
+
+  try {
+    const pair = harness.actions.action("pair");
+    await assert.rejects(
+      () => pair("PAIR-MAIN", { agent: "main" }),
+      (error) => {
+        assert.equal(error.message.includes("HTTP 401"), true);
+        assert.equal(error.message.includes(leakedBody), false);
+        assert.equal(error.message.includes(tokenA), false);
+        return true;
+      },
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("lifecycle events use exact credentials and one revoked Agent does not block another", async () => {

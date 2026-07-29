@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0-beta.4 (unreleased)
+
+- Add `kindergarten status [--json]` with fully redacted per-Agent credential
+  presence and Gateway activation state.
+- Persist `restart_required` after pair/unpair and mark the configuration
+  `active` only after the Gateway actually starts.
+- Return an explicit restart command after credential changes.
+- Classify HTTP and network failures without printing response bodies, headers,
+  credentials, hashes, or internal stack details.
+
 ## 0.5.0-beta.3
 
 - Store scoped runtime credentials by `provider:nativeAgentId`.

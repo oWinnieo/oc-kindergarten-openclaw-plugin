@@ -7,7 +7,7 @@ function commandHarness() {
   const actions = new Map();
   const rootCommand = {
     command(name) {
-      assert.equal(["pair", "unpair"].includes(name), true);
+      assert.equal(["status", "pair", "unpair"].includes(name), true);
       return {
         argument() {
           return this;
@@ -149,7 +149,16 @@ test("pair exchanges the one-time code and persists the scoped credential", asyn
     mode: "restart",
     reason: "OC Kindergarten runtime credential updated",
   });
+  assert.equal(
+    draft.plugins.entries["oc-kindergarten-bridge"].config.gatewayActivation
+      .state,
+    "restart_required",
+  );
   assert.equal(output.join("\n").includes(issuedToken), false);
   assert.equal(output.join("\n").includes('"credentialStored": true'), true);
+  assert.equal(
+    output.join("\n").includes('"restartCommand": "openclaw gateway restart"'),
+    true,
+  );
   assert.equal(hooks.has("agent_end"), true);
 });

@@ -2,17 +2,41 @@ import { randomUUID } from "node:crypto";
 const DEFAULT_ENDPOINT = "https://kindergarten-dev.rococo.dev/api/openclaw/events";
 const DEFAULT_AGENT_ID = "agent-scout";
 const BRIDGE_ADAPTER_VERSION = "2.3.0";
-const PLUGIN_VERSION = "0.5.0-beta.3";
+const PLUGIN_VERSION = "0.5.0-beta.4";
 const PROVIDER = "openclaw";
 const SCOPED_TOKEN_RE = /^ockg_rt_[A-Za-z0-9_-]{43}$/;
 const AUDIO_TAG_RE = /\[\[\s*audio_as_voice\s*\]\]/gi;
 const REPLY_TAG_RE = /\[\[\s*(?:reply_to_current|reply_to\s*:\s*([^\]\n]+))\s*\]\]/gi;
 class HttpResponseError extends Error {
     status;
-    constructor(status, responseText) {
-        super(`HTTP ${status}: ${responseText}`);
+    constructor(status) {
+        const message = status === 401
+            ? "HTTP 401: credential is invalid or revoked; pair the target Agent again."
+            : status === 404
+                ? "HTTP 404: enrollment or Agent binding was not found."
+                : status === 409
+                    ? "HTTP 409: enrollment or binding state changed; refresh the web page and retry."
+                    : status === 408
+                        ? "HTTP 408: request timed out; check the network and retry."
+                        : status === 429
+                            ? "HTTP 429: too many requests; wait briefly and retry."
+                            : status >= 500
+                                ? `HTTP ${status}: OC Kindergarten is temporarily unavailable.`
+                                : `HTTP ${status}: OC Kindergarten rejected the request.`;
+        super(message);
         this.status = status;
     }
+}
+function safeOperationalError(error) {
+    if (error instanceof HttpResponseError)
+        return error;
+    if (typeof error === "object" &&
+        error !== null &&
+        "name" in error &&
+        error.name === "AbortError") {
+        return new Error("OC Kindergarten request timed out; check DNS, TLS, and network connectivity, then retry.");
+    }
+    return new Error("OC Kindergarten network request failed; check DNS, TLS, proxy, and endpoint connectivity, then retry.");
 }
 function sanitizeOpenClawDisplayText(value) {
     return value
@@ -91,6 +115,83 @@ function nativeAgentIdFromCredentialKey(key) {
 function isScopedToken(token) {
     return Boolean(token && SCOPED_TOKEN_RE.test(token));
 }
+function gatewayActivationState(config) {
+    const state = config.gatewayActivation?.state;
+    return state === "active" || state === "restart_required"
+        ? state
+        : "unknown";
+}
+function credentialStatusSnapshot(config, nativeAgentIds) {
+    const credentialEntries = Object.entries(config.credentials ?? {}).flatMap(([key, value]) => {
+        const nativeAgentId = nativeAgentIdFromCredentialKey(key);
+        return nativeAgentId && isScopedToken(value?.trim())
+            ? [[nativeAgentId, true]]
+            : [];
+    });
+    const presentByAgent = new Map(credentialEntries);
+    const configuredAgents = new Set(nativeAgentIds);
+    const allAgentIds = [
+        ...new Set([
+            ...nativeAgentIds,
+            ...credentialEntries.map(([nativeAgentId]) => nativeAgentId),
+        ]),
+    ].sort((first, second) => first.localeCompare(second));
+    const activation = gatewayActivationState(config);
+    return {
+        schemaVersion: 1,
+        pluginVersion: PLUGIN_VERSION,
+        gatewayActivation: {
+            state: activation,
+            ...(config.gatewayActivation?.reason
+                ? { reason: config.gatewayActivation.reason }
+                : {}),
+            ...(config.gatewayActivation?.updatedAt
+                ? { updatedAt: config.gatewayActivation.updatedAt }
+                : {}),
+            restartRequired: activation !== "active",
+            next: activation === "active"
+                ? "No Gateway restart is pending."
+                : "Run: openclaw gateway restart",
+        },
+        credentials: allAgentIds.map((nativeAgentId) => ({
+            provider: PROVIDER,
+            nativeAgentId,
+            configuredAgent: configuredAgents.has(nativeAgentId),
+            presence: presentByAgent.has(nativeAgentId) ? "present" : "missing",
+            source: presentByAgent.has(nativeAgentId)
+                ? "per_agent_store"
+                : "none",
+        })),
+        legacy: {
+            scopedMigration: isScopedToken(config.token?.trim()) ? "pending" : "not_pending",
+            globalCompatibility: Boolean(config.token?.trim()) && !isScopedToken(config.token?.trim()),
+        },
+        secretsRedacted: true,
+    };
+}
+function printCredentialStatus(snapshot, json) {
+    if (json) {
+        console.log(JSON.stringify(snapshot, null, 2));
+        return;
+    }
+    console.log("OC Kindergarten credential status");
+    console.log(`Gateway: ${snapshot.gatewayActivation.state}${snapshot.gatewayActivation.restartRequired ? " (restart required)" : ""}`);
+    for (const credential of snapshot.credentials) {
+        console.log(`${credential.provider}:${credential.nativeAgentId} ${credential.presence} ` +
+            `[${credential.source}${credential.configuredAgent ? "" : ", Agent missing from config"}]`);
+    }
+    if (snapshot.credentials.length === 0) {
+        console.log("No configured OpenClaw Agents or per-Agent credentials found.");
+    }
+    if (snapshot.legacy.scopedMigration === "pending") {
+        console.log("Legacy beta.2 scoped credential migration: pending");
+    }
+    if (snapshot.legacy.globalCompatibility) {
+        console.log("Legacy/internal global compatibility credential: present");
+    }
+    console.log(snapshot.gatewayActivation.next);
+    console.log("Secrets: redacted");
+}
 function contextFields(context) {
     return {
         ...(context.runId ? { runId: context.runId } : {}),
@@ -133,6 +234,7 @@ const plugin = {
         let bridgeSequence = 0;
         let deliveryQueue = Promise.resolve();
         let legacyMigrationPromise;
+        let currentGatewayActivation = gatewayActivationState(config);
         const resolveClassroomAgentId = (context) => {
             if (context.agentId) {
                 const mappedAgentId = agentMap[context.agentId]?.trim();
@@ -192,7 +294,7 @@ const plugin = {
                     });
                     const responseText = await response.text();
                     if (!response.ok) {
-                        throw new HttpResponseError(response.status, responseText);
+                        throw new HttpResponseError(response.status);
                     }
                     if (!responseText)
                         return {};
@@ -218,7 +320,7 @@ const plugin = {
                     clearTimeout(timeout);
                 }
             }
-            throw lastError instanceof Error ? lastError : new Error(String(lastError));
+            throw safeOperationalError(lastError);
         };
         const configuredLocalNativeAgentIds = () => [
             ...new Set((api.config.agents?.list ?? [])
@@ -227,6 +329,14 @@ const plugin = {
         ];
         const persistCredential = async (nativeAgentId, scopedToken, options) => {
             credentials.set(credentialKey(nativeAgentId), scopedToken);
+            const nextGatewayActivation = {
+                state: options.restart
+                    ? "restart_required"
+                    : "active",
+                reason: "credential_updated",
+                updatedAt: new Date().toISOString(),
+            };
+            currentGatewayActivation = nextGatewayActivation.state;
             await api.runtime.config.mutateConfigFile({
                 afterWrite: options.restart
                     ? {
@@ -260,6 +370,7 @@ const plugin = {
                             endpoint,
                             credentials: nextCredentials,
                             identityMode: "server",
+                            gatewayActivation: nextGatewayActivation,
                         },
                     };
                 },
@@ -306,6 +417,38 @@ const plugin = {
                 return false;
             })();
             return legacyMigrationPromise;
+        };
+        const markGatewayActive = async () => {
+            if (currentGatewayActivation === "active")
+                return;
+            const nextGatewayActivation = {
+                state: "active",
+                reason: "gateway_started",
+                updatedAt: new Date().toISOString(),
+            };
+            await api.runtime.config.mutateConfigFile({
+                afterWrite: {
+                    mode: "none",
+                    reason: "OC Kindergarten Gateway activation confirmed",
+                },
+                mutate: (draft) => {
+                    const plugins = (draft.plugins ??= {});
+                    const entries = (plugins.entries ??= {});
+                    const currentEntry = entries["oc-kindergarten-bridge"] ?? {};
+                    const currentConfig = {
+                        ...(currentEntry.config ?? {}),
+                    };
+                    entries["oc-kindergarten-bridge"] = {
+                        ...currentEntry,
+                        enabled: true,
+                        config: {
+                            ...currentConfig,
+                            gatewayActivation: nextGatewayActivation,
+                        },
+                    };
+                },
+            });
+            currentGatewayActivation = "active";
         };
         const credentialForAgent = async (nativeAgentId) => {
             if (identityMode !== "server")
@@ -406,6 +549,22 @@ const plugin = {
                 .command("kindergarten")
                 .description("OC Kindergarten enrollment commands");
             kindergarten
+                .command("status")
+                .description("Show non-secret per-Agent credential and Gateway activation status")
+                .option("--json", "Print machine-readable redacted JSON")
+                .action((options) => {
+                const currentEntry = openClawConfig.plugins?.entries?.["oc-kindergarten-bridge"];
+                const currentConfig = {
+                    ...(currentEntry?.config ?? {}),
+                };
+                const configuredAgentIds = (Array.isArray(openClawConfig.agents?.list)
+                    ? openClawConfig.agents.list
+                    : [])
+                    .map((agent) => agent.id?.trim())
+                    .filter((agentId) => Boolean(agentId));
+                printCredentialStatus(credentialStatusSnapshot(currentConfig, configuredAgentIds), options.json === true);
+            });
+            kindergarten
                 .command("pair")
                 .description("Pair one local OpenClaw Agent with a parent enrollment")
                 .argument("<pairing-code>", "One-time code shown by OC Kindergarten")
@@ -492,7 +651,9 @@ const plugin = {
                     provider: pairing.provider,
                     nativeAgentId: pairing.nativeAgentId,
                     credentialStored: true,
-                    next: "Return to OC Kindergarten and confirm the Agent profile.",
+                    gatewayActivation: "restart_required",
+                    restartCommand: "openclaw gateway restart",
+                    next: "Run the restart command, then return to OC Kindergarten and confirm the Agent profile.",
                 }, null, 2));
             });
             kindergarten
@@ -508,6 +669,12 @@ const plugin = {
                 const key = credentialKey(nativeAgentId);
                 credentials.delete(key);
                 let credentialRemoved = false;
+                const nextGatewayActivation = {
+                    state: "restart_required",
+                    reason: "credential_removed",
+                    updatedAt: new Date().toISOString(),
+                };
+                currentGatewayActivation = nextGatewayActivation.state;
                 await api.runtime.config.mutateConfigFile({
                     afterWrite: {
                         mode: "restart",
@@ -533,6 +700,7 @@ const plugin = {
                             config: {
                                 ...currentConfig,
                                 credentials: nextCredentials,
+                                gatewayActivation: nextGatewayActivation,
                             },
                         };
                     },
@@ -542,7 +710,9 @@ const plugin = {
                     provider: PROVIDER,
                     nativeAgentId,
                     credentialRemoved,
-                    next: "Archive or delete the Agent in OC Kindergarten separately if desired.",
+                    gatewayActivation: "restart_required",
+                    restartCommand: "openclaw gateway restart",
+                    next: "Run the restart command, then archive or delete the Agent in OC Kindergarten separately if desired.",
                 }, null, 2));
             });
         }, { commands: ["kindergarten"] });
@@ -550,6 +720,7 @@ const plugin = {
             if (identityMode === "server") {
                 await migrateLegacyScopedCredential();
             }
+            await markGatewayActive();
             const identities = identityMode === "server"
                 ? configuredNativeAgents()
                 : configuredClassroomAgents();

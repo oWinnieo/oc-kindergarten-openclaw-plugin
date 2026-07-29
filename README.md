@@ -25,6 +25,7 @@ openclaw plugins enable oc-kindergarten-bridge
 ```bash
 openclaw kindergarten pair XXXXX-XXXXX-XXXXX-XXXXX --agent main
 openclaw gateway restart
+openclaw kindergarten status
 ```
 
 `pair` 会完成以下操作：
@@ -43,7 +44,20 @@ openclaw gateway restart
 
 ```bash
 openclaw kindergarten unpair --agent main
+openclaw gateway restart
 ```
+
+开发中的 beta.4 增加非敏感状态检查：
+
+```bash
+openclaw kindergarten status
+openclaw kindergarten status --json
+```
+
+它只输出 `provider + nativeAgentId`、`present | missing`、配置来源和
+`active | restart_required | unknown`，不会输出 credential、hash、配对码、完整配置或可逆
+指纹。pair/unpair 后必须按输出执行 `openclaw gateway restart`；Gateway 真正启动后状态才会
+变为 `active`。
 
 从 beta.2 升级时，插件会用原 scoped credential 对本机已配置 Agent 做身份探测，识别成功后
 原值迁移到对应 Agent 键并删除旧的单 `token` 字段。迁移不会输出或重新签发 secret。旧的
