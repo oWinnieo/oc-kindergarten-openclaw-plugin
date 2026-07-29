@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.0-beta.4 (unreleased)
+## 0.5.0-beta.4 (2026-07-29)
 
 - Add `kindergarten status [--json]` with fully redacted per-Agent credential
   presence and Gateway activation state.
