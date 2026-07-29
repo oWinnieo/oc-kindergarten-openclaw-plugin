@@ -59,7 +59,7 @@ test("pair exchanges the one-time code and persists the scoped credential", asyn
   let requestedRestart;
   const issuedToken = `ockg_rt_${"A".repeat(43)}`;
   const originalFetch = globalThis.fetch;
-  const originalLog = console.log;
+  const originalWrite = process.stdout.write;
   const output = [];
   globalThis.fetch = async (url, init) => {
     requested = { url: String(url), init };
@@ -80,7 +80,10 @@ test("pair exchanges the one-time code and persists the scoped credential", asyn
       { status: 200, headers: { "content-type": "application/json" } },
     );
   };
-  console.log = (value) => output.push(String(value));
+  process.stdout.write = (value) => {
+    output.push(String(value));
+    return true;
+  };
 
   try {
     plugin.register({
@@ -135,7 +138,7 @@ test("pair exchanges the one-time code and persists the scoped credential", asyn
     await pair("AAAAA-BBBBB-CCCCC-DDDDD", { agent: "main" });
   } finally {
     globalThis.fetch = originalFetch;
-    console.log = originalLog;
+    process.stdout.write = originalWrite;
   }
 
   assert.equal(

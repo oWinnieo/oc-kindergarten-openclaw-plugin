@@ -13,6 +13,8 @@
   operator states.
 - Classify HTTP and network failures without printing response bodies, headers,
   credentials, hashes, or internal stack details.
+- Write CLI results directly to stdout so `--json` remains machine-readable
+  when OpenClaw redirects plugin console logging to stderr.
 
 ## 0.5.0-beta.3
 

@@ -162,7 +162,7 @@ test("pairing, rotation, and unpair update only the selected Agent", async () =>
     agents: ["main", "second", "existing"],
   });
   const originalFetch = globalThis.fetch;
-  const originalLog = console.log;
+  const originalWrite = process.stdout.write;
   const output = [];
   const issued = new Map([
     ["main", tokenA],
@@ -173,7 +173,10 @@ test("pairing, rotation, and unpair update only the selected Agent", async () =>
     const nativeAgentId = request.discovery.nativeAgentId;
     return pairingResponse(nativeAgentId, issued.get(nativeAgentId));
   };
-  console.log = (value) => output.push(String(value));
+  process.stdout.write = (value) => {
+    output.push(String(value));
+    return true;
+  };
 
   try {
     const pair = harness.actions.action("pair");
@@ -193,7 +196,7 @@ test("pairing, rotation, and unpair update only the selected Agent", async () =>
     await unpair({ agent: "main" });
   } finally {
     globalThis.fetch = originalFetch;
-    console.log = originalLog;
+    process.stdout.write = originalWrite;
   }
 
   assert.deepEqual(bridgeConfig(harness).credentials, {
@@ -231,15 +234,18 @@ test("status reports redacted per-Agent presence and restart state", () => {
     },
     agents: ["main", "second"],
   });
-  const originalLog = console.log;
+  const originalWrite = process.stdout.write;
   const output = [];
-  console.log = (value) => output.push(String(value));
+  process.stdout.write = (value) => {
+    output.push(String(value));
+    return true;
+  };
 
   try {
     const status = harness.actions.action("status");
     status({ json: true });
   } finally {
-    console.log = originalLog;
+    process.stdout.write = originalWrite;
   }
 
   const rendered = output.join("\n");
@@ -334,14 +340,17 @@ test("apply restarts the Gateway, verifies readiness, and reports applied withou
       };
     },
   });
-  const originalLog = console.log;
+  const originalWrite = process.stdout.write;
   const output = [];
-  console.log = (value) => output.push(String(value));
+  process.stdout.write = (value) => {
+    output.push(String(value));
+    return true;
+  };
 
   try {
     await harness.actions.action("apply")({ json: true });
   } finally {
-    console.log = originalLog;
+    process.stdout.write = originalWrite;
   }
 
   assert.deepEqual(calls, [
@@ -387,14 +396,17 @@ test("apply records a redacted restart_failed result that can be retried safely"
       termination: "exit",
     }),
   });
-  const originalLog = console.log;
+  const originalWrite = process.stdout.write;
   const output = [];
-  console.log = (value) => output.push(String(value));
+  process.stdout.write = (value) => {
+    output.push(String(value));
+    return true;
+  };
 
   try {
     await harness.actions.action("apply")({ json: true });
   } finally {
-    console.log = originalLog;
+    process.stdout.write = originalWrite;
   }
 
   const activation = bridgeConfig(harness).gatewayActivation;
@@ -450,13 +462,13 @@ test("apply safely retries a previous restart_failed state and preserves all cre
       };
     },
   });
-  const originalLog = console.log;
-  console.log = () => {};
+  const originalWrite = process.stdout.write;
+  process.stdout.write = () => true;
 
   try {
     await harness.actions.action("apply")({ json: true });
   } finally {
-    console.log = originalLog;
+    process.stdout.write = originalWrite;
   }
 
   assert.equal(calls.length, 2);

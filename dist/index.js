@@ -198,31 +198,34 @@ function credentialStatusSnapshot(config, nativeAgentIds) {
 }
 function printCredentialStatus(snapshot, json) {
     if (json) {
-        console.log(JSON.stringify(snapshot, null, 2));
+        writeCliLine(JSON.stringify(snapshot, null, 2));
         return;
     }
-    console.log("OC Kindergarten credential status");
-    console.log("Configuration: written");
-    console.log(`Gateway: ${snapshot.gatewayActivation.state}${snapshot.gatewayActivation.state === "restart_failed"
+    writeCliLine("OC Kindergarten credential status");
+    writeCliLine("Configuration: written");
+    writeCliLine(`Gateway: ${snapshot.gatewayActivation.state}${snapshot.gatewayActivation.state === "restart_failed"
         ? " (last restart attempt failed)"
         : snapshot.gatewayActivation.restartRequired
             ? " (restart required)"
             : ""}`);
     for (const credential of snapshot.credentials) {
-        console.log(`${credential.provider}:${credential.nativeAgentId} ${credential.presence} ` +
+        writeCliLine(`${credential.provider}:${credential.nativeAgentId} ${credential.presence} ` +
             `[${credential.source}${credential.configuredAgent ? "" : ", Agent missing from config"}]`);
     }
     if (snapshot.credentials.length === 0) {
-        console.log("No configured OpenClaw Agents or per-Agent credentials found.");
+        writeCliLine("No configured OpenClaw Agents or per-Agent credentials found.");
     }
     if (snapshot.legacy.scopedMigration === "pending") {
-        console.log("Legacy beta.2 scoped credential migration: pending");
+        writeCliLine("Legacy beta.2 scoped credential migration: pending");
     }
     if (snapshot.legacy.globalCompatibility) {
-        console.log("Legacy/internal global compatibility credential: present");
+        writeCliLine("Legacy/internal global compatibility credential: present");
     }
-    console.log(snapshot.gatewayActivation.next);
-    console.log("Secrets: redacted");
+    writeCliLine(snapshot.gatewayActivation.next);
+    writeCliLine("Secrets: redacted");
+}
+function writeCliLine(value) {
+    process.stdout.write(`${value}\n`);
 }
 function contextFields(context) {
     return {
@@ -737,26 +740,26 @@ const plugin = {
                 .action(async (options) => {
                 const result = await runGatewayApply();
                 if (options.json === true) {
-                    console.log(JSON.stringify(result, null, 2));
+                    writeCliLine(JSON.stringify(result, null, 2));
                     return;
                 }
                 if (result.ok) {
-                    console.log("Configuration: written");
-                    console.log("Gateway: applied");
-                    console.log("Gateway RPC readiness: verified");
-                    console.log("Secrets: redacted");
+                    writeCliLine("Configuration: written");
+                    writeCliLine("Gateway: applied");
+                    writeCliLine("Gateway RPC readiness: verified");
+                    writeCliLine("Secrets: redacted");
                     return;
                 }
-                console.log("Configuration: written");
-                console.log("Gateway: restart_failed");
+                writeCliLine("Configuration: written");
+                writeCliLine("Gateway: restart_failed");
                 const failure = result.failure ?? {
                     stage: "readiness_probe",
                     code: "unavailable",
                 };
-                console.log(`Failure: ${failure.stage}/${failure.code}`);
-                console.log(`Retry: ${result.retryCommand}`);
-                console.log(`Fallback: ${result.fallbackCommand}`);
-                console.log("Secrets: redacted");
+                writeCliLine(`Failure: ${failure.stage}/${failure.code}`);
+                writeCliLine(`Retry: ${result.retryCommand}`);
+                writeCliLine(`Fallback: ${result.fallbackCommand}`);
+                writeCliLine("Secrets: redacted");
             });
             kindergarten
                 .command("pair")
@@ -838,7 +841,7 @@ const plugin = {
                 await persistCredential(nativeAgentId, issuedToken, {
                     restart: true,
                 });
-                console.log(JSON.stringify({
+                writeCliLine(JSON.stringify({
                     ok: response.ok === true,
                     enrollmentId: pairing.enrollmentId,
                     status: pairing.status,
@@ -902,7 +905,7 @@ const plugin = {
                         };
                     },
                 });
-                console.log(JSON.stringify({
+                writeCliLine(JSON.stringify({
                     ok: true,
                     provider: PROVIDER,
                     nativeAgentId,
