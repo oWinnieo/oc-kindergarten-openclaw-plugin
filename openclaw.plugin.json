@@ -15,7 +15,13 @@
       "help": "Optional full /api/runtime/enrollments/pair URL; derived from endpoint by default."
     },
     "token": {
-      "label": "Agent event token",
+      "label": "Legacy Agent event token",
+      "help": "Reserved for legacy/internal global-token compatibility and automatic beta.2 migration.",
+      "sensitive": true
+    },
+    "credentials": {
+      "label": "Per-Agent runtime credentials",
+      "help": "Managed by the pair/unpair commands; keys are provider:nativeAgentId.",
       "sensitive": true
     },
     "identityMode": {
@@ -35,6 +41,10 @@
     "shareAssistantMessages": {
       "label": "Share assistant message previews",
       "help": "Opt in to sending a sanitized final assistant preview of at most 280 characters."
+    },
+    "gatewayActivation": {
+      "label": "Gateway activation state",
+      "help": "Managed by the plugin; contains only non-secret restart status metadata."
     }
   },
   "configSchema": {
@@ -52,6 +62,17 @@
       },
       "token": {
         "type": "string"
+      },
+      "credentials": {
+        "type": "object",
+        "propertyNames": {
+          "pattern": "^openclaw:[A-Za-z0-9][A-Za-z0-9._:-]*$"
+        },
+        "additionalProperties": {
+          "type": "string",
+          "pattern": "^ockg_rt_[A-Za-z0-9_-]{43}$"
+        },
+        "default": {}
       },
       "identityMode": {
         "type": "string",
@@ -77,6 +98,53 @@
       "shareAssistantMessages": {
         "type": "boolean",
         "default": false
+      },
+      "gatewayActivation": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "active",
+              "applied",
+              "restart_required",
+              "restart_failed",
+              "unknown"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "credential_updated",
+              "credential_removed",
+              "gateway_started",
+              "gateway_restart_failed"
+            ]
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lastFailure": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "stage": {
+                "type": "string",
+                "enum": ["restart_command", "readiness_probe"]
+              },
+              "code": {
+                "type": "string",
+                "enum": ["command_failed", "timeout", "unavailable"]
+              },
+              "updatedAt": {
+                "type": "string",
+                "format": "date-time"
+              }
+            }
+          }
+        }
       }
     }
   }

@@ -4,29 +4,28 @@ import test from "node:test";
 import plugin from "../dist/index.js";
 
 function commandHarness() {
-  let action;
-  const pairCommand = {
-    argument() {
-      return this;
-    },
-    requiredOption() {
-      return this;
-    },
-    option() {
-      return this;
-    },
-    description() {
-      return this;
-    },
-    action(handler) {
-      action = handler;
-      return this;
-    },
-  };
+  const actions = new Map();
   const rootCommand = {
     command(name) {
-      assert.equal(name, "pair");
-      return pairCommand;
+      assert.equal(["status", "apply", "pair", "unpair"].includes(name), true);
+      return {
+        argument() {
+          return this;
+        },
+        requiredOption() {
+          return this;
+        },
+        option() {
+          return this;
+        },
+        description() {
+          return this;
+        },
+        action(handler) {
+          actions.set(name, handler);
+          return this;
+        },
+      };
     },
     description() {
       return this;
@@ -39,7 +38,7 @@ function commandHarness() {
         return rootCommand;
       },
     },
-    action: () => action,
+    action: (name = "pair") => actions.get(name),
   };
 }
 
@@ -60,7 +59,7 @@ test("pair exchanges the one-time code and persists the scoped credential", asyn
   let requestedRestart;
   const issuedToken = `ockg_rt_${"A".repeat(43)}`;
   const originalFetch = globalThis.fetch;
-  const originalLog = console.log;
+  const originalWrite = process.stdout.write;
   const output = [];
   globalThis.fetch = async (url, init) => {
     requested = { url: String(url), init };
@@ -81,20 +80,41 @@ test("pair exchanges the one-time code and persists the scoped credential", asyn
       { status: 200, headers: { "content-type": "application/json" } },
     );
   };
-  console.log = (value) => output.push(String(value));
+  process.stdout.write = (value) => {
+    output.push(String(value));
+    return true;
+  };
 
   try {
     plugin.register({
       pluginConfig: {},
+      config: {
+        agents: {
+          list: [{ id: "main", name: "Main Agent" }],
+        },
+      },
       logger: {
+        info() {},
         warn() {},
       },
       runtime: {
         config: {
           async mutateConfigFile({ afterWrite, mutate }) {
             requestedRestart = afterWrite;
-            await mutate(draft);
-            return { nextConfig: draft };
+            const result = await mutate(draft);
+            return { nextConfig: draft, result };
+          },
+        },
+        system: {
+          async runCommandWithTimeout() {
+            return {
+              stdout: "",
+              stderr: "",
+              code: 0,
+              signal: null,
+              killed: false,
+              termination: "exit",
+            };
           },
         },
       },
@@ -118,7 +138,7 @@ test("pair exchanges the one-time code and persists the scoped credential", asyn
     await pair("AAAAA-BBBBB-CCCCC-DDDDD", { agent: "main" });
   } finally {
     globalThis.fetch = originalFetch;
-    console.log = originalLog;
+    process.stdout.write = originalWrite;
   }
 
   assert.equal(
@@ -127,8 +147,14 @@ test("pair exchanges the one-time code and persists the scoped credential", asyn
   );
   assert.equal(requested.init.headers.authorization, undefined);
   assert.equal(
-    draft.plugins.entries["oc-kindergarten-bridge"].config.token,
+    draft.plugins.entries["oc-kindergarten-bridge"].config.credentials[
+      "openclaw:main"
+    ],
     issuedToken,
+  );
+  assert.equal(
+    draft.plugins.entries["oc-kindergarten-bridge"].config.token,
+    undefined,
   );
   assert.equal(
     draft.plugins.entries["oc-kindergarten-bridge"].config.identityMode,
@@ -138,7 +164,18 @@ test("pair exchanges the one-time code and persists the scoped credential", asyn
     mode: "restart",
     reason: "OC Kindergarten runtime credential updated",
   });
+  assert.equal(
+    draft.plugins.entries["oc-kindergarten-bridge"].config.gatewayActivation
+      .state,
+    "restart_required",
+  );
   assert.equal(output.join("\n").includes(issuedToken), false);
   assert.equal(output.join("\n").includes('"credentialStored": true'), true);
+  assert.equal(
+    output.join("\n").includes(
+      '"applyCommand": "openclaw kindergarten apply"',
+    ),
+    true,
+  );
   assert.equal(hooks.has("agent_end"), true);
 });

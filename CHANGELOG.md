@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.5.0-beta.4 (2026-07-29)
+
+- Add `kindergarten status [--json]` with fully redacted per-Agent credential
+  presence and Gateway activation state.
+- Persist `restart_required` after pair/unpair and distinguish configuration
+  writes from the running Gateway's `applied` state.
+- Add `kindergarten apply [--json]` to restart the Gateway, verify deep RPC
+  readiness, record redacted `restart_failed` summaries, and support safe retry.
+- Keep backward compatibility with the previous persisted `active` value while
+  reporting the clearer `applied | restart_required | restart_failed | unknown`
+  operator states.
+- Classify HTTP and network failures without printing response bodies, headers,
+  credentials, hashes, or internal stack details.
+- Write CLI results directly to stdout so `--json` remains machine-readable
+  when OpenClaw redirects plugin console logging to stderr.
+
+## 0.5.0-beta.3
+
+- Store scoped runtime credentials by `provider:nativeAgentId`.
+- Select only the exact Agent credential for server-resolved lifecycle events.
+- Preserve isolated legacy/internal global-token compatibility.
+- Migrate the beta.2 single scoped token through authenticated identity probes
+  without printing or reissuing the secret.
+- Add `kindergarten unpair --agent <id>` for isolated local credential removal.
+
 ## 0.5.0-beta.2
 
 - Include the compiled `dist/` entrypoint required by OpenClaw Git installs.
