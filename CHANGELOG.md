@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0-beta.5 (2026-12-04)
+
+- Persist the installation runtime instance ID across CLI and Gateway processes and keep event IDs unique across restarts.
+- Store each scoped credential's paired runtime instance ID, report upgrades that need the original binding, and remove that scope on unpair.
+
 ## 0.5.0-beta.4 (2026-07-29)
 
 - Add `kindergarten status [--json]` with fully redacted per-Agent credential

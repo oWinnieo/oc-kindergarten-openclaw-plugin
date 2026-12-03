@@ -45,6 +45,14 @@
     "gatewayActivation": {
       "label": "Gateway activation state",
       "help": "Managed by the plugin; contains only non-secret restart status metadata."
+    },
+    "runtimeInstanceId": {
+      "label": "Installation runtime instance ID",
+      "help": "Stable installation identity initialized by the plugin."
+    },
+    "credentialRuntimeInstanceIds": {
+      "label": "Paired runtime instance IDs",
+      "help": "Pairing scope for each credential. For upgrades, use the original ID from the Agent's confirmed enrollment."
     }
   },
   "configSchema": {
@@ -76,7 +84,10 @@
       },
       "identityMode": {
         "type": "string",
-        "enum": ["static", "server"],
+        "enum": [
+          "static",
+          "server"
+        ],
         "default": "server"
       },
       "defaultAgentId": {
@@ -92,7 +103,10 @@
       },
       "unmappedAgentPolicy": {
         "type": "string",
-        "enum": ["skip", "default"],
+        "enum": [
+          "skip",
+          "default"
+        ],
         "default": "skip"
       },
       "shareAssistantMessages": {
@@ -132,11 +146,18 @@
             "properties": {
               "stage": {
                 "type": "string",
-                "enum": ["restart_command", "readiness_probe"]
+                "enum": [
+                  "restart_command",
+                  "readiness_probe"
+                ]
               },
               "code": {
                 "type": "string",
-                "enum": ["command_failed", "timeout", "unavailable"]
+                "enum": [
+                  "command_failed",
+                  "timeout",
+                  "unavailable"
+                ]
               },
               "updatedAt": {
                 "type": "string",
@@ -145,6 +166,23 @@
             }
           }
         }
+      },
+      "runtimeInstanceId": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128
+      },
+      "credentialRuntimeInstanceIds": {
+        "type": "object",
+        "propertyNames": {
+          "pattern": "^openclaw:[A-Za-z0-9][A-Za-z0-9._:-]*$"
+        },
+        "additionalProperties": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "default": {}
       }
     }
   }
