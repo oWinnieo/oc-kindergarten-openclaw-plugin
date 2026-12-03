@@ -15,7 +15,7 @@ OC Kindergarten 的私有内测 OpenClaw 插件。它把 Agent 生命周期和�
 
 ```bash
 openclaw plugins install \
-  'git:https://github.com/oWinnieo/oc-kindergarten-openclaw-plugin.git#v0.5.0-beta.4' \
+  'git:https://github.com/oWinnieo/oc-kindergarten-openclaw-plugin.git#v0.5.0-beta.5' \
   --force
 openclaw plugins enable oc-kindergarten-bridge
 ```
@@ -59,6 +59,14 @@ openclaw kindergarten apply --json
 它只输出 `provider + nativeAgentId`、`present | missing`、配置来源和
 `applied | restart_required | restart_failed | unknown`，不会输出 credential、hash、配对码、
 完整配置或可逆指纹。旧版配置中的 `active` 会按 `applied` 读取。
+
+`beta.5` 起，插件持久化安装实例 ID，并在配对时保存服务端绑定的实例 ID。
+CLI 和 Gateway 重启后会继续使用同一绑定，事件 ID 仍按进程独立生成。
+
+从旧版升级时，如果 `kindergarten status --json` 报告 `migration_required`，
+请从该 Agent 已确认的入园记录取得原始运行实例 ID，并只写入该 Agent 的配置键
+`plugins.entries[\"oc-kindergarten-bridge\"].config.credentialRuntimeInstanceIds[\"openclaw:<agent>\"]`。
+随后执行 `openclaw kindergarten apply`。无法取得原始 ID 时，请用新配对码重新入园。
 
 pair/unpair 成功只表示配置已经持久化，状态为 `restart_required`。随后执行
 `openclaw kindergarten apply`，插件会调用 Gateway restart，并使用

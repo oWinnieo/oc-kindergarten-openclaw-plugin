@@ -191,6 +191,12 @@ test("pairing, rotation, and unpair update only the selected Agent", async () =>
       "openclaw:second": tokenB,
     });
     assert.equal(bridgeConfig(harness).token, legacyGlobalToken);
+    const { runtimeInstanceId, credentialRuntimeInstanceIds } = bridgeConfig(harness);
+    assert.ok(runtimeInstanceId);
+    assert.deepEqual(credentialRuntimeInstanceIds, {
+      "openclaw:main": runtimeInstanceId,
+      "openclaw:second": runtimeInstanceId,
+    });
 
     const unpair = harness.actions.action("unpair");
     await unpair({ agent: "main" });
@@ -204,6 +210,9 @@ test("pairing, rotation, and unpair update only the selected Agent", async () =>
     "openclaw:second": tokenB,
   });
   assert.equal(bridgeConfig(harness).token, legacyGlobalToken);
+  assert.deepEqual(bridgeConfig(harness).credentialRuntimeInstanceIds, {
+    "openclaw:second": bridgeConfig(harness).runtimeInstanceId,
+  });
   assert.equal(
     bridgeConfig(harness).gatewayActivation.state,
     "restart_required",
@@ -585,6 +594,10 @@ for (const [name, failure, expected] of [
 test("lifecycle events use exact credentials and one revoked Agent does not block another", async () => {
   const harness = createHarness({
     pluginConfig: {
+      credentialRuntimeInstanceIds: {
+        "openclaw:main": "paired-main-instance",
+        "openclaw:second": "paired-second-instance",
+      },
       credentials: {
         "openclaw:main": tokenA,
         "openclaw:second": tokenB,
@@ -619,11 +632,12 @@ test("lifecycle events use exact credentials and one revoked Agent does not bloc
     assert.deepEqual(
       firstEvents.map(({ payload, authorization }) => [
         payload.nativeAgentId,
+        payload.runtimeInstanceId,
         authorization,
       ]),
       [
-        ["main", `Bearer ${tokenA}`],
-        ["second", `Bearer ${tokenB}`],
+        ["main", "paired-main-instance", `Bearer ${tokenA}`],
+        ["second", "paired-second-instance", `Bearer ${tokenB}`],
       ],
     );
 
@@ -739,6 +753,7 @@ test("legacy global token remains isolated and exact scoped credentials take pre
   const harness = createHarness({
     pluginConfig: {
       token: globalToken,
+      credentialRuntimeInstanceIds: { "openclaw:main": "paired-main-instance" },
       credentials: {
         "openclaw:main": tokenA,
       },
@@ -805,6 +820,10 @@ test("beta.2 single credential migrates without reissue and survives restart", a
     assert.equal(bridgeConfig(first).token, undefined);
     assert.equal(bridgeConfig(first).credentials["openclaw:second"], tokenB);
     assert.equal(
+      bridgeConfig(first).credentialRuntimeInstanceIds["openclaw:second"],
+      bridgeConfig(first).runtimeInstanceId,
+    );
+    assert.equal(
       first.afterWrites.some(({ mode }) => mode === "none"),
       true,
     );
@@ -839,4 +858,67 @@ test("beta.2 single credential migrates without reissue and survives restart", a
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("a pairing and independent Gateways reuse the runtime ID but emit unique event IDs", async () => {
+  const cli = createHarness({ pluginConfig: {}, agents: ["main"] });
+  const originalFetch = globalThis.fetch;
+  const originalWrite = process.stdout.write;
+  const requests = [];
+  globalThis.fetch = async (url, init) => {
+    const payload = JSON.parse(init.body);
+    requests.push(payload);
+    if (String(url).endsWith("/pair")) return pairingResponse("main", tokenA);
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  process.stdout.write = () => true;
+
+  try {
+    await cli.actions.action("pair")("PAIR", { agent: "main" });
+    const pairedId = requests[0].discovery.runtimeInstanceId;
+    assert.equal(bridgeConfig(cli).runtimeInstanceId, pairedId);
+    assert.equal(bridgeConfig(cli).credentialRuntimeInstanceIds["openclaw:main"], pairedId);
+    for (let restart = 0; restart < 2; restart += 1) {
+      const gateway = createHarness({ pluginConfig: bridgeConfig(cli), agents: ["main"] });
+      await gateway.hooks.get("gateway_start")({ port: 18789 });
+    }
+    const starts = requests.filter(({ hook }) => hook === "gateway_start");
+    assert.equal(starts.length, 2);
+    assert.ok(starts.every(({ runtimeInstanceId }) => runtimeInstanceId === pairedId));
+    assert.notEqual(starts[0].bridgeEventId, starts[1].bridgeEventId);
+  } finally {
+    process.stdout.write = originalWrite;
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("an upgraded scoped credential waits for its original runtime ID without using the global credential", async () => {
+  const gateway = createHarness({
+    pluginConfig: {
+      token: "legacy-global",
+      runtimeInstanceId: "new-installation-id",
+      credentials: { "openclaw:main": tokenA },
+    },
+    agents: ["main"],
+  });
+  const originalFetch = globalThis.fetch;
+  const originalWrite = process.stdout.write;
+  const output = [];
+  let requestCount = 0;
+  globalThis.fetch = async () => {
+    requestCount += 1;
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  process.stdout.write = (value) => { output.push(String(value)); return true; };
+  try {
+    await gateway.hooks.get("gateway_start")({ port: 18789 });
+    await gateway.actions.action("status")({ json: true });
+  } finally {
+    process.stdout.write = originalWrite;
+    globalThis.fetch = originalFetch;
+  }
+  assert.equal(requestCount, 0);
+  assert.equal(JSON.parse(output.join("")).credentials[0].runtimeScope, "migration_required");
+  assert.equal(output.join("").includes(tokenA), false);
+  assert.equal(bridgeConfig(gateway).credentials["openclaw:main"] === tokenA, true);
 });
