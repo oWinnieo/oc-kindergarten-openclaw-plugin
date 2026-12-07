@@ -37,7 +37,7 @@ openclaw kindergarten status
 4. 写入 Gateway 安全重启意图；CLI 退出后由 operator 显式执行上面的 apply 命令；
 5. 只在终端输出配对状态，不输出凭据。
 
-返回幼儿园网页确认展示名、职责和角色造型后，Agent 才会公开入园。
+返回幼儿园网页确认展示名、职责和角色造型后，Agent 才会公开入学。
 
 同一 Gateway 可以继续为其他 Agent 配对。轮换某个 Agent 的配对码只更新该 Agent；如需在
 本地删除一个 Agent 的凭据而不影响其他 Agent：
@@ -64,9 +64,9 @@ openclaw kindergarten apply --json
 CLI 和 Gateway 重启后会继续使用同一绑定，事件 ID 仍按进程独立生成。
 
 从旧版升级时，如果 `kindergarten status --json` 报告 `migration_required`，
-请从该 Agent 已确认的入园记录取得原始运行实例 ID，并只写入该 Agent 的配置键
+请从该 Agent 已确认的入学记录取得原始运行实例 ID，并只写入该 Agent 的配置键
 `plugins.entries[\"oc-kindergarten-bridge\"].config.credentialRuntimeInstanceIds[\"openclaw:<agent>\"]`。
-随后执行 `openclaw kindergarten apply`。无法取得原始 ID 时，请用新配对码重新入园。
+随后执行 `openclaw kindergarten apply`。无法取得原始 ID 时，请用新配对码重新入学。
 
 pair/unpair 成功只表示配置已经持久化，状态为 `restart_required`。随后执行
 `openclaw kindergarten apply`，插件会调用 Gateway restart，并使用

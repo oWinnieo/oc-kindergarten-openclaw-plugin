@@ -45,7 +45,7 @@ type HookContext = {
 };
 
 const DEFAULT_ENDPOINT =
-  "https://kindergarten-dev.rococo.dev/api/openclaw/events";
+  "https://kirara.ing/api/openclaw/events";
 const DEFAULT_AGENT_ID = "agent-scout";
 const BRIDGE_ADAPTER_VERSION = "2.3.0";
 const PLUGIN_VERSION = "0.5.0-beta.5";

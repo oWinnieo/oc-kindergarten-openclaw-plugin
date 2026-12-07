@@ -143,7 +143,7 @@ test("pair exchanges the one-time code and persists the scoped credential", asyn
 
   assert.equal(
     requested.url,
-    "https://kindergarten-dev.rococo.dev/api/runtime/enrollments/pair",
+    "https://kirara.ing/api/runtime/enrollments/pair",
   );
   assert.equal(requested.init.headers.authorization, undefined);
   assert.equal(

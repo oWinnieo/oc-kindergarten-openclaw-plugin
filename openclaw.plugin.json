@@ -62,7 +62,7 @@
       "endpoint": {
         "type": "string",
         "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://",
-        "default": "https://kindergarten-dev.rococo.dev/api/openclaw/events"
+        "default": "https://kirara.ing/api/openclaw/events"
       },
       "pairingEndpoint": {
         "type": "string",
