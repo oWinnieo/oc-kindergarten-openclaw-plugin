@@ -9,4 +9,4 @@ screenshots, issues, or commits. A pairing response returns it only once.
 
 The plugin never sends prompts, tool arguments, session history, raw errors, or
 provider credentials. Assistant message previews are disabled by default and
-require an explicit `shareAssistantMessages: true` opt-in.
+require fresh owner consent in Kirara on each send. An explicit `shareAssistantMessages: false` also blocks previews locally.

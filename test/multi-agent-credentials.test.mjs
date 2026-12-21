@@ -922,3 +922,43 @@ test("an upgraded scoped credential waits for its original runtime ID without us
   assert.equal(output.join("").includes(tokenA), false);
   assert.equal(bridgeConfig(gateway).credentials["openclaw:main"] === tokenA, true);
 });
+
+test("reply previews require fresh scoped consent, including retries", async () => {
+  for (const mode of ["deny", "allow", "invalid", "offline", "local-off", "revoke"]) {
+    const harness = createHarness({ pluginConfig: {
+      credentials: { "openclaw:main": tokenA },
+      credentialRuntimeInstanceIds: { "openclaw:main": "paired-main-instance" },
+      ...(mode === "local-off" ? { shareAssistantMessages: false } : {}),
+    } });
+    const original = globalThis.fetch;
+    const checks = [];
+    const sent = [];
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (String(url).endsWith("/reply-consent")) {
+        checks.push(body);
+        if (mode === "offline") throw new Error("offline");
+        const enabled = mode === "invalid" ? "true" : mode === "allow" || (mode === "revoke" && checks.length === 1);
+        return Response.json({ enabled });
+      }
+      if (body.hook === "agent_end") {
+        sent.push(body);
+        if (mode === "revoke" && sent.length === 1) return new Response("", {status: 503});
+      }
+      return Response.json({ok:true});
+    };
+    try {
+      harness.hooks.get("agent_end")({success:true, messages:[
+        { role:"user", content:"private prompt" }, { role:"assistant", content:"example reply" },
+      ]}, {agentId:"main"});
+      await harness.hooks.get("gateway_stop")({reason:"drain"});
+      assert.equal(checks.length, mode === "local-off" ? 0 : mode === "revoke" ? 2 : 1, mode);
+      assert.doesNotMatch(JSON.stringify(checks), /private prompt|example reply/);
+      assert.doesNotMatch(JSON.stringify(sent), /private prompt/);
+      assert.equal(sent.at(-1).data.success, true);
+      assert.equal(sent.at(-1).data.messageContent, mode === "allow" ? "example reply" : undefined);
+    } finally {
+      globalThis.fetch = original;
+    }
+  }
+});

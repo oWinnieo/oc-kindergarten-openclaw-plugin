@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 const DEFAULT_ENDPOINT = "https://kirara.ing/api/openclaw/events";
 const DEFAULT_AGENT_ID = "agent-scout";
 const BRIDGE_ADAPTER_VERSION = "2.3.0";
-const PLUGIN_VERSION = "0.6.0-beta.1";
+const PLUGIN_VERSION = "0.6.0-beta.2";
 const PROVIDER = "openclaw";
 const GATEWAY_APPLY_COMMAND = "openclaw kirara apply";
 const GATEWAY_RESTART_COMMAND = "openclaw gateway restart";
@@ -263,7 +263,7 @@ const plugin = {
         const defaultAgentId = config.defaultAgentId?.trim() || DEFAULT_AGENT_ID;
         const agentMap = config.agentMap ?? {};
         const unmappedAgentPolicy = config.unmappedAgentPolicy ?? "skip";
-        const shareAssistantMessages = config.shareAssistantMessages === true;
+        const shareAssistantMessages = config.shareAssistantMessages !== false;
         const eventSourceId = randomUUID();
         let runtimeInstanceId = config.runtimeInstanceId?.trim();
         let pendingRuntimeInstanceId;
@@ -318,15 +318,47 @@ const plugin = {
                 (identityMode === "server"
                     ? sessionNativeAgentMap.has(context.sessionKey)
                     : sessionClassroomAgentMap.has(context.sessionKey))));
+        // Never send content in the check or cache approval across retries.
+        const canPreview = async (event, token) => {
+            if (!token || event.bridgeVersion !== 2 || typeof event.nativeAgentId !== "string"
+                || credentials.get(credentialKey(event.nativeAgentId)) !== token)
+                return false;
+            try {
+                const response = await fetch(new URL("/api/runtime/reply-consent", endpoint).href, {
+                    method: "POST",
+                    headers: { "content-type": "application/json", authorization: "Bearer " + token },
+                    body: JSON.stringify({
+                        provider: event.provider,
+                        nativeAgentId: event.nativeAgentId,
+                        runtimeInstanceId: event.runtimeInstanceId,
+                        observedAt: event.observedAt,
+                    }),
+                    redirect: "error",
+                    cache: "no-store",
+                    signal: AbortSignal.timeout(2000),
+                });
+                return response.ok && (await response.json()).enabled === true;
+            }
+            catch {
+                return false;
+            }
+        };
         const postTo = async (target, payload, bearerToken) => {
             let lastError;
             for (const delayMs of [0, 250, 750]) {
                 if (delayMs)
                     await new Promise((resolve) => setTimeout(resolve, delayMs));
+                if (payload.hook === "agent_end" && payload.data) {
+                    const data = payload.data;
+                    if (data.messageContent && !(await canPreview(payload, bearerToken))) {
+                        delete data.messageContent;
+                    }
+                }
                 const controller = new AbortController();
                 const timeout = setTimeout(() => controller.abort(), 2500);
                 try {
                     const response = await fetch(target, {
+                        redirect: "error",
                         method: "POST",
                         headers: {
                             "content-type": "application/json",
