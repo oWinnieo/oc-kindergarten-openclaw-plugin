@@ -1,7 +1,7 @@
 # Security
 
-Do not report vulnerabilities through public issues during the private beta.
-Contact the Kirara operator through the private beta channel.
+Report vulnerabilities privately to the Kirara operator. Do not disclose
+vulnerability details or credentials in public issues.
 
 The plugin stores a scoped runtime credential in the sensitive `token` field of
 the OpenClaw plugin configuration. Never paste that value into chat, logs,

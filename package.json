@@ -7,7 +7,7 @@
     "type": "git",
     "url": "git+https://github.com/oWinnieo/oc-kindergarten-openclaw-plugin.git"
   },
-  "license": "UNLICENSED",
+  "license": "MIT",
   "type": "module",
   "files": [
     "dist/",
