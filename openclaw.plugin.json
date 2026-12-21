@@ -40,7 +40,7 @@
     },
     "shareAssistantMessages": {
       "label": "Share assistant message previews",
-      "help": "Follow owner consent in Kirara (off by default). Set false to also block previews locally."
+      "help": "Local switch, on unless set to false. Previews are sent only when this is on and the owner allows them in Kirara (off by default there)."
     },
     "gatewayActivation": {
       "label": "Gateway activation state",
@@ -53,6 +53,10 @@
     "credentialRuntimeInstanceIds": {
       "label": "Paired runtime instance IDs",
       "help": "Pairing scope for each credential. For upgrades, use the original ID from the Agent's confirmed enrollment."
+    },
+    "legacyMigration": {
+      "label": "Old plugin migration record",
+      "help": "Managed by the plugin; records that the oc-kindergarten-bridge pairing was carried over once. Contains no secrets."
     }
   },
   "configSchema": {
@@ -182,6 +186,26 @@
           "maxLength": 128
         },
         "default": {}
+      },
+      "legacyMigration": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "source": {
+            "type": "string",
+            "enum": [
+              "oc-kindergarten-bridge"
+            ]
+          },
+          "migratedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "agents": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
       }
     }
   }

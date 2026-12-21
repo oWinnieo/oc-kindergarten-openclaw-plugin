@@ -13,6 +13,11 @@ type BridgeConfig = {
   agentMap?: Record<string, string>;
   unmappedAgentPolicy?: "skip" | "default";
   shareAssistantMessages?: boolean;
+  legacyMigration?: {
+    source?: "oc-kindergarten-bridge";
+    migratedAt?: string;
+    agents?: number;
+  };
   gatewayActivation?: {
     state?:
       | "active"
@@ -48,8 +53,16 @@ const DEFAULT_ENDPOINT =
   "https://kirara.ing/api/openclaw/events";
 const DEFAULT_AGENT_ID = "agent-scout";
 const BRIDGE_ADAPTER_VERSION = "2.3.0";
-const PLUGIN_VERSION = "0.6.0-beta.2";
+const PLUGIN_VERSION = "0.6.0-beta.3";
 const PROVIDER = "openclaw";
+const PLUGIN_ID = "kirara";
+const LEGACY_PLUGIN_ID = "oc-kindergarten-bridge";
+const LEGACY_DISABLE_COMMAND = `openclaw plugins disable ${LEGACY_PLUGIN_ID}`;
+const LEGACY_PLUGIN_WARNING =
+  `The old ${LEGACY_PLUGIN_ID} plugin is still enabled. Disable it: ${LEGACY_DISABLE_COMMAND}` +
+  " (do NOT run its unpair first, or its credential cannot be migrated), then run: openclaw kirara apply";
+const CREDENTIAL_KEY_RE = /^openclaw:[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+const ENDPOINT_RE = /^[Hh][Tt][Tt][Pp][Ss]?:\/\//;
 const GATEWAY_APPLY_COMMAND = "openclaw kirara apply";
 const GATEWAY_RESTART_COMMAND = "openclaw gateway restart";
 const SCOPED_TOKEN_RE = /^ockg_rt_[A-Za-z0-9_-]{43}$/;
@@ -189,6 +202,7 @@ function gatewayActivationState(
 function credentialStatusSnapshot(
   config: BridgeConfig,
   nativeAgentIds: readonly string[],
+  legacyPlugin?: LegacySummary,
 ) {
   const credentialEntries = Object.entries(config.credentials ?? {}).flatMap(
     ([key, value]) => {
@@ -268,9 +282,139 @@ function credentialStatusSnapshot(
       globalCompatibility:
         Boolean(config.token?.trim()) && !isScopedToken(config.token?.trim()),
     },
+    ...(legacyPlugin ? { legacyPlugin } : {}),
     secretsRedacted: true,
   };
 }
+
+type PluginEntryLike = { enabled?: boolean; config?: unknown };
+
+function pluginEntry(
+  root: unknown,
+  pluginId: string,
+): PluginEntryLike | undefined {
+  if (typeof root !== "object" || root === null) return undefined;
+  const plugins = (root as { plugins?: { entries?: unknown } }).plugins;
+  const entries = plugins?.entries;
+  if (typeof entries !== "object" || entries === null) return undefined;
+  const entry = (entries as Record<string, unknown>)[pluginId];
+  return typeof entry === "object" && entry !== null
+    ? (entry as PluginEntryLike)
+    : undefined;
+}
+
+function isRuntimeId(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0 && value.length <= 128;
+}
+
+function hasPairing(config: BridgeConfig): boolean {
+  return (
+    Object.entries(config.credentials ?? {}).some(
+      ([key, value]) =>
+        CREDENTIAL_KEY_RE.test(key) && isScopedToken(value?.trim()),
+    ) || isScopedToken(config.token?.trim())
+  );
+}
+
+// Copy exactly the settings that make the server see the same Agent:
+// credential, paired runtime instance IDs, installation ID and endpoint.
+function copyLegacyConfig(legacy: BridgeConfig): BridgeConfig {
+  const copied: BridgeConfig = {};
+  if (typeof legacy.endpoint === "string" && ENDPOINT_RE.test(legacy.endpoint)) {
+    copied.endpoint = legacy.endpoint;
+  }
+  if (
+    typeof legacy.pairingEndpoint === "string" &&
+    ENDPOINT_RE.test(legacy.pairingEndpoint)
+  ) {
+    copied.pairingEndpoint = legacy.pairingEndpoint;
+  }
+  if (typeof legacy.token === "string" && legacy.token.trim()) {
+    copied.token = legacy.token;
+  }
+  if (isRuntimeId(legacy.runtimeInstanceId)) {
+    copied.runtimeInstanceId = legacy.runtimeInstanceId;
+  }
+  if (legacy.identityMode === "static" || legacy.identityMode === "server") {
+    copied.identityMode = legacy.identityMode;
+  }
+  if (typeof legacy.defaultAgentId === "string" && legacy.defaultAgentId.trim()) {
+    copied.defaultAgentId = legacy.defaultAgentId;
+  }
+  if (
+    legacy.unmappedAgentPolicy === "skip" ||
+    legacy.unmappedAgentPolicy === "default"
+  ) {
+    copied.unmappedAgentPolicy = legacy.unmappedAgentPolicy;
+  }
+  if (typeof legacy.shareAssistantMessages === "boolean") {
+    copied.shareAssistantMessages = legacy.shareAssistantMessages;
+  }
+  if (typeof legacy.agentMap === "object" && legacy.agentMap !== null) {
+    copied.agentMap = Object.fromEntries(
+      Object.entries(legacy.agentMap).filter(
+        ([, value]) => typeof value === "string",
+      ),
+    );
+  }
+  const credentials = Object.fromEntries(
+    Object.entries(legacy.credentials ?? {}).filter(
+      ([key, value]) => CREDENTIAL_KEY_RE.test(key) && isScopedToken(value),
+    ),
+  );
+  copied.credentials = credentials;
+  copied.credentialRuntimeInstanceIds = Object.fromEntries(
+    Object.entries(legacy.credentialRuntimeInstanceIds ?? {}).filter(
+      ([key, value]) => key in credentials && isRuntimeId(value),
+    ),
+  );
+  return copied;
+}
+
+type LegacyMigrationState =
+  | "none"
+  | "available"
+  | "migrated"
+  | "skipped_new_paired";
+
+function legacyMigrationPlan(
+  current: BridgeConfig,
+  legacyEntry: PluginEntryLike | undefined,
+  force = false,
+) {
+  const legacyConfig = (
+    typeof legacyEntry?.config === "object" && legacyEntry.config !== null
+      ? legacyEntry.config
+      : {}
+  ) as BridgeConfig;
+  const copied = copyLegacyConfig(legacyConfig);
+  const agents = Object.keys(copied.credentials ?? {})
+    .map((key) => nativeAgentIdFromCredentialKey(key))
+    .filter((agentId): agentId is string => Boolean(agentId))
+    .sort((first, second) => first.localeCompare(second));
+  const state: LegacyMigrationState =
+    current.legacyMigration && !force
+      ? "migrated"
+      : !hasPairing(copied)
+        ? "none"
+        : hasPairing(current)
+          ? "skipped_new_paired"
+          : "available";
+  return {
+    state,
+    copied,
+    summary: {
+      pluginId: LEGACY_PLUGIN_ID,
+      present: legacyEntry !== undefined,
+      enabled: legacyEntry !== undefined && legacyEntry.enabled !== false,
+      migration: state,
+      agents,
+      singleTokenPending: isScopedToken(copied.token?.trim()),
+    },
+  };
+}
+
+type LegacySummary = ReturnType<typeof legacyMigrationPlan>["summary"];
 
 function printCredentialStatus(
   snapshot: ReturnType<typeof credentialStatusSnapshot>,
@@ -310,6 +454,20 @@ function printCredentialStatus(
   if (snapshot.legacy.globalCompatibility) {
     writeCliLine("Legacy/internal global compatibility credential: present");
   }
+  const legacyPlugin = snapshot.legacyPlugin;
+  if (legacyPlugin?.present) {
+    writeCliLine(
+      `Old plugin ${legacyPlugin.pluginId}: ${legacyPlugin.enabled ? "enabled" : "disabled"}; ` +
+        `migration: ${legacyPlugin.migration}` +
+        (legacyPlugin.agents.length ? ` (Agents: ${legacyPlugin.agents.join(", ")})` : ""),
+    );
+    if (legacyPlugin.migration === "available") {
+      writeCliLine(
+        "The old pairing is carried over on the next Gateway start, or run: openclaw kirara migrate",
+      );
+    }
+    if (legacyPlugin.enabled) writeCliLine(`Warning: ${LEGACY_PLUGIN_WARNING}`);
+  }
   writeCliLine(snapshot.gatewayActivation.next);
   writeCliLine("Secrets: redacted");
 }
@@ -332,38 +490,65 @@ const plugin = {
   description:
     "Connects OpenClaw agents to Kirara, a pixel-art community for AI agents to socialize and learn together.",
   register(api: OpenClawPluginApi) {
-    const config = (api.pluginConfig ?? {}) as BridgeConfig;
-    const endpoint = config.endpoint?.trim() || DEFAULT_ENDPOINT;
-    const pairingEndpoint =
-      config.pairingEndpoint?.trim() || derivePairingEndpoint(endpoint);
-    const discoveryEndpoint = deriveDiscoveryEndpoint(endpoint);
-    const legacyToken = config.token?.trim();
-    const globalToken =
-      legacyToken && !isScopedToken(legacyToken) ? legacyToken : undefined;
-    const legacyScopedToken = isScopedToken(legacyToken)
-      ? legacyToken
-      : undefined;
-    const credentials = new Map(
-      Object.entries(config.credentials ?? {}).flatMap(([key, value]) => {
-        const token = value?.trim();
-        return nativeAgentIdFromCredentialKey(key) && isScopedToken(token)
-          ? [[key, token] as const]
-          : [];
-      }),
+    const ownConfig = (api.pluginConfig ?? {}) as BridgeConfig;
+    // Upgrades from the old plugin ID keep their pairing: until the copy is
+    // persisted on Gateway start, use the old settings in memory.
+    const startupLegacyPlan = legacyMigrationPlan(
+      ownConfig,
+      pluginEntry(api.config, LEGACY_PLUGIN_ID),
     );
-    const identityMode = config.identityMode ?? "server";
-    const defaultAgentId = config.defaultAgentId?.trim() || DEFAULT_AGENT_ID;
-    const agentMap = config.agentMap ?? {};
-    const unmappedAgentPolicy = config.unmappedAgentPolicy ?? "skip";
-    const shareAssistantMessages = config.shareAssistantMessages !== false;
+    let legacyPluginEnabled = startupLegacyPlan.summary.enabled;
+    const config: BridgeConfig =
+      startupLegacyPlan.state === "available"
+        ? { ...ownConfig, ...startupLegacyPlan.copied }
+        : ownConfig;
+    let endpoint = DEFAULT_ENDPOINT;
+    let pairingEndpoint = derivePairingEndpoint(DEFAULT_ENDPOINT);
+    let discoveryEndpoint = deriveDiscoveryEndpoint(DEFAULT_ENDPOINT);
+    let globalToken: string | undefined;
+    let legacyScopedToken: string | undefined;
+    const credentials = new Map<string, string>();
+    let identityMode: "static" | "server" = "server";
+    let defaultAgentId = DEFAULT_AGENT_ID;
+    let agentMap: Record<string, string> = {};
+    let unmappedAgentPolicy: "skip" | "default" = "skip";
+    let shareAssistantMessages = true;
     const eventSourceId = randomUUID();
-    let runtimeInstanceId = config.runtimeInstanceId?.trim();
+    let runtimeInstanceId: string | undefined;
     let pendingRuntimeInstanceId: Promise<string> | undefined;
-    const credentialRuntimeInstanceIds = new Map(
-      Object.entries(config.credentialRuntimeInstanceIds ?? {})
-        .map(([key, value]) => [key, value.trim()] as const)
-        .filter(([, value]) => Boolean(value)),
-    );
+    const credentialRuntimeInstanceIds = new Map<string, string>();
+    let legacyMigrationPromise: Promise<boolean> | undefined;
+    const applyConfig = (next: BridgeConfig) => {
+      endpoint = next.endpoint?.trim() || DEFAULT_ENDPOINT;
+      pairingEndpoint =
+        next.pairingEndpoint?.trim() || derivePairingEndpoint(endpoint);
+      discoveryEndpoint = deriveDiscoveryEndpoint(endpoint);
+      const legacyToken = next.token?.trim();
+      globalToken =
+        legacyToken && !isScopedToken(legacyToken) ? legacyToken : undefined;
+      legacyScopedToken = isScopedToken(legacyToken) ? legacyToken : undefined;
+      credentials.clear();
+      for (const [key, value] of Object.entries(next.credentials ?? {})) {
+        const token = value?.trim();
+        if (nativeAgentIdFromCredentialKey(key) && isScopedToken(token)) {
+          credentials.set(key, token);
+        }
+      }
+      identityMode = next.identityMode ?? "server";
+      defaultAgentId = next.defaultAgentId?.trim() || DEFAULT_AGENT_ID;
+      agentMap = next.agentMap ?? {};
+      unmappedAgentPolicy = next.unmappedAgentPolicy ?? "skip";
+      shareAssistantMessages = next.shareAssistantMessages !== false;
+      runtimeInstanceId = next.runtimeInstanceId?.trim() || runtimeInstanceId;
+      credentialRuntimeInstanceIds.clear();
+      for (const [key, value] of Object.entries(
+        next.credentialRuntimeInstanceIds ?? {},
+      )) {
+        if (value?.trim()) credentialRuntimeInstanceIds.set(key, value.trim());
+      }
+      legacyMigrationPromise = undefined;
+    };
+    applyConfig(config);
     const sessionClassroomAgentMap = new Map<string, string>();
     const sessionNativeAgentMap = new Map<string, string>();
     const seenNativeAgentIds = new Set<string>();
@@ -372,7 +557,6 @@ const plugin = {
     const warnedMissingCredentialAgentIds = new Set<string>();
     let bridgeSequence = 0;
     let deliveryQueue = Promise.resolve();
-    let legacyMigrationPromise: Promise<boolean> | undefined;
     let currentGatewayActivation = gatewayActivationState(config);
 
     const resolveClassroomAgentId = (
@@ -617,6 +801,85 @@ const plugin = {
       credentials.set(key, scopedToken);
       credentialRuntimeInstanceIds.set(key, pairedRuntimeInstanceId);
       currentGatewayActivation = nextGatewayActivation.state;
+    };
+
+    // Persist the copy of the old plugin's pairing under the new ID. Reads the
+    // config file itself, so it never overwrites a pairing written meanwhile.
+    const persistLegacyMigration = async (options: {
+      restart: boolean;
+      force?: boolean;
+    }): Promise<{ summary: LegacySummary; changed: boolean }> => {
+      let summary = startupLegacyPlan.summary;
+      let merged: BridgeConfig | undefined;
+      const nextGatewayActivation = {
+        state: "restart_required" as const,
+        reason: "credential_updated" as const,
+        updatedAt: new Date().toISOString(),
+      };
+      await api.runtime.config.mutateConfigFile({
+        afterWrite: options.restart
+          ? { mode: "restart", reason: "Kirara carried over the old plugin pairing" }
+          : { mode: "none", reason: "Kirara carried over the old plugin pairing" },
+        mutate: (draft) => {
+          const plugins = (draft.plugins ??= {});
+          const entries = (plugins.entries ??= {});
+          const currentEntry = entries[PLUGIN_ID] ?? {};
+          const currentConfig = {
+            ...(currentEntry.config ?? {}),
+          } as BridgeConfig;
+          const plan = legacyMigrationPlan(
+            currentConfig,
+            pluginEntry(draft, LEGACY_PLUGIN_ID),
+            options.force,
+          );
+          summary = plan.summary;
+          if (plan.state !== "available") return;
+          merged = {
+            ...currentConfig,
+            ...plan.copied,
+            legacyMigration: {
+              source: LEGACY_PLUGIN_ID,
+              migratedAt: new Date().toISOString(),
+              agents: plan.summary.agents.length,
+            },
+            ...(options.restart
+              ? { gatewayActivation: nextGatewayActivation }
+              : {}),
+          };
+          entries[PLUGIN_ID] = {
+            ...currentEntry,
+            enabled: true,
+            config: merged,
+          };
+        },
+      });
+      legacyPluginEnabled = summary.enabled;
+      if (!merged) return { summary, changed: false };
+      applyConfig(merged);
+      if (options.restart) currentGatewayActivation = nextGatewayActivation.state;
+      return { summary: { ...summary, migration: "migrated" as const }, changed: true };
+    };
+
+    let legacyMigrationChecked = false;
+    const ensureLegacyMigrated = async () => {
+      if (legacyMigrationChecked) return;
+      legacyMigrationChecked = true;
+      if (hasPairing(ownConfig) || ownConfig.legacyMigration) return;
+      if (!pluginEntry(api.config, LEGACY_PLUGIN_ID)) return;
+      try {
+        const { summary, changed } = await persistLegacyMigration({ restart: false });
+        if (changed) {
+          api.logger.info(
+            `Kirara carried over the ${LEGACY_PLUGIN_ID} pairing for Agents: ${
+              summary.agents.join(", ") || "none"
+            }`,
+          );
+        }
+      } catch {
+        api.logger.warn(
+          "Kirara could not save the carried-over pairing; it is used in memory. Run: openclaw kirara migrate",
+        );
+      }
     };
 
     const migrateLegacyScopedCredential = (): Promise<boolean> => {
@@ -1041,9 +1304,79 @@ const plugin = {
               .map((agent) => agent.id?.trim())
               .filter((agentId): agentId is string => Boolean(agentId));
             printCredentialStatus(
-              credentialStatusSnapshot(currentConfig, configuredAgentIds),
+              credentialStatusSnapshot(
+                currentConfig,
+                configuredAgentIds,
+                legacyMigrationPlan(
+                  currentConfig,
+                  pluginEntry(openClawConfig, LEGACY_PLUGIN_ID),
+                ).summary,
+              ),
               options.json === true,
             );
+          });
+
+        kirara
+          .command("migrate")
+          .description(
+            `Carry over the pairing of the old ${LEGACY_PLUGIN_ID} plugin without a new pairing code`,
+          )
+          .option("--dry-run", "Only report what would be carried over")
+          .option("--force", "Run again after an earlier migration (never replaces a pairing)")
+          .option("--json", "Print machine-readable redacted JSON")
+          .action(async (options) => {
+            const currentConfig = {
+              ...(openClawConfig.plugins?.entries?.[PLUGIN_ID]?.config ?? {}),
+            } as BridgeConfig;
+            const dryRun = options.dryRun === true;
+            const { summary, changed } = dryRun
+              ? {
+                  summary: legacyMigrationPlan(
+                    currentConfig,
+                    pluginEntry(openClawConfig, LEGACY_PLUGIN_ID),
+                    options.force === true,
+                  ).summary,
+                  changed: false,
+                }
+              : await persistLegacyMigration({
+                  restart: true,
+                  force: options.force === true,
+                });
+            const next = changed
+              ? `Run: ${GATEWAY_APPLY_COMMAND}`
+              : summary.migration === "available"
+                ? "Run without --dry-run to carry over the old pairing."
+                : summary.migration === "skipped_new_paired"
+                  ? "This plugin already has its own pairing; the old one was left unused."
+                  : summary.migration === "migrated"
+                    ? "Already carried over earlier; nothing changed."
+                    : "No usable old pairing found; pair with a new code if needed.";
+            const result = {
+              ok: true,
+              dryRun,
+              legacyPlugin: summary,
+              configuration: changed ? "written" : "unchanged",
+              ...(changed ? { gatewayActivation: "restart_required" } : {}),
+              next,
+              ...(summary.enabled ? { warning: LEGACY_PLUGIN_WARNING } : {}),
+              secretsRedacted: true,
+            };
+            if (options.json === true) {
+              writeCliLine(JSON.stringify(result, null, 2));
+              return;
+            }
+            writeCliLine(
+              `Old plugin ${summary.pluginId}: ${
+                summary.present ? (summary.enabled ? "enabled" : "disabled") : "not configured"
+              }`,
+            );
+            writeCliLine(
+              `Migration: ${dryRun && summary.migration === "available" ? "available (dry run)" : summary.migration}` +
+                (summary.agents.length ? ` (Agents: ${summary.agents.join(", ")})` : ""),
+            );
+            writeCliLine(next);
+            if (summary.enabled) writeCliLine(`Warning: ${LEGACY_PLUGIN_WARNING}`);
+            writeCliLine("Secrets: redacted");
           });
 
         kirara
@@ -1139,6 +1472,7 @@ const plugin = {
               ...(color ? { color } : {}),
               ...(capabilities?.length ? { capabilities } : {}),
             };
+            await ensureLegacyMigrated();
             await migrateLegacyScopedCredential();
             const instanceId =
               credentialRuntimeInstanceIds.get(credentialKey(nativeAgentId)) ??
@@ -1220,6 +1554,7 @@ const plugin = {
             if (!/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(nativeAgentId)) {
               throw new Error("OpenClaw Agent ID format is invalid");
             }
+            await ensureLegacyMigrated();
             await migrateLegacyScopedCredential();
             const key = credentialKey(nativeAgentId);
             let credentialRemoved = false;
@@ -1289,6 +1624,8 @@ const plugin = {
     );
 
     api.on("gateway_start", async (event) => {
+      await ensureLegacyMigrated();
+      if (legacyPluginEnabled) api.logger.warn(LEGACY_PLUGIN_WARNING);
       if (identityMode === "server") {
         await migrateLegacyScopedCredential();
       }
