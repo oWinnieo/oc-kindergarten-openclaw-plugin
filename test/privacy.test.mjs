@@ -490,9 +490,22 @@ test("without agent_end a run ends after it settles, never on the first model ca
       modelEvent("r2", { outcome: "error", failureKind: "timeout" }),
       { agentId: "main", runId: "r2" },
     );
-    mock.timers.tick(10_000);
+    mock.timers.tick(30_000);
+    await flush();
+    // Hosts retry failed calls with backoff: a retry keeps the same run open.
+    assert.equal(ends().length, 1);
+    harness.hooks.get("model_call_started")(modelEvent("r2"), { agentId: "main", runId: "r2" });
+    harness.hooks.get("model_call_ended")(
+      modelEvent("r2", { outcome: "error", failureKind: "timeout" }),
+      { agentId: "main", runId: "r2" },
+    );
+    mock.timers.tick(44_999);
+    await flush();
+    assert.equal(ends().length, 1);
+    mock.timers.tick(1);
     await flush();
     assert.deepEqual(ends().at(-1), { success: false, error: "agent_failed" });
+    assert.equal(sent.filter(({ hook }) => hook === "before_agent_run").length, 2);
 
     // Tracking is bounded: the oldest of 300 open runs is forgotten.
     for (let index = 0; index < 300; index += 1) {

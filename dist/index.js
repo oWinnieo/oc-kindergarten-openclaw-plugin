@@ -50,6 +50,9 @@ const RUN_TTL_MS = 30 * 60_000;
 // A run counts as finished when no model call or tool has been active for
 // this long after its last model call (used when agent_end is unavailable).
 const RUN_SETTLE_MS = 10_000;
+// After a failed model call hosts may retry the same run with backoff of
+// 30 seconds or more, so a failed run waits longer before it counts as ended.
+const RUN_SETTLE_AFTER_ERROR_MS = 45_000;
 const PREVIEW_MAX_CODE_POINTS = 280;
 // Retired hosts now redirect or are gone, and requests refuse redirects.
 const LEGACY_HOSTS = {
@@ -1566,7 +1569,7 @@ const plugin = {
                     success: !run.failed,
                     ...(run.failed ? { error: "agent_failed" } : {}),
                 });
-            }, RUN_SETTLE_MS);
+            }, run.failed ? RUN_SETTLE_AFTER_ERROR_MS : RUN_SETTLE_MS);
             run.timer.unref?.();
         };
         // Runs only when previews are on: checks consent first, and only then

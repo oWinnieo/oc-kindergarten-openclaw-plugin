@@ -124,6 +124,9 @@ const RUN_TTL_MS = 30 * 60_000;
 // A run counts as finished when no model call or tool has been active for
 // this long after its last model call (used when agent_end is unavailable).
 const RUN_SETTLE_MS = 10_000;
+// After a failed model call hosts may retry the same run with backoff of
+// 30 seconds or more, so a failed run waits longer before it counts as ended.
+const RUN_SETTLE_AFTER_ERROR_MS = 45_000;
 const PREVIEW_MAX_CODE_POINTS = 280;
 // Retired hosts now redirect or are gone, and requests refuse redirects.
 const LEGACY_HOSTS: Record<string, string> = {
@@ -1879,7 +1882,8 @@ const plugin = {
     // Run lifecycle from metadata-only hooks. A run starts with its first
     // model call or tool call; duplicate starts of the same run are merged
     // here, keyed by Agent and run ID in memory only. A run is treated as
-    // finished after RUN_SETTLE_MS with no model call or tool in progress
+    // finished after RUN_SETTLE_MS (longer after a failed model call) with no
+    // model call or tool in progress
     // after a model call ended, or at agent_end when previews are enabled.
     type RunState = {
       key: string;
@@ -1951,7 +1955,7 @@ const plugin = {
           success: !run.failed,
           ...(run.failed ? { error: "agent_failed" as const } : {}),
         });
-      }, RUN_SETTLE_MS);
+      }, run.failed ? RUN_SETTLE_AFTER_ERROR_MS : RUN_SETTLE_MS);
       run.timer.unref?.();
     };
 
