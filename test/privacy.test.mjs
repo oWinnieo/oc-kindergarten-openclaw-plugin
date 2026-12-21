@@ -91,7 +91,7 @@ function siteConfig(origin, extra = {}) {
   };
 }
 
-function createHarness(pluginConfig, { conversationAccess = false, runCommand } = {}) {
+function createHarness(pluginConfig, { conversationAccess = false, runCommand, agents } = {}) {
   const hooks = new Map();
   const actions = new Map();
   const warnings = [];
@@ -99,7 +99,7 @@ function createHarness(pluginConfig, { conversationAccess = false, runCommand } 
   const afterWrites = [];
   const commands = [];
   const draft = {
-    agents: { list: [{ id: M.nativeAgent }, { id: "other" }] },
+    agents: agents ?? { list: [{ id: M.nativeAgent }, { id: "other" }] },
     plugins: {
       entries: {
         kirara: {
@@ -672,7 +672,8 @@ test("nothing is sent after unpair or gateway_stop, including queued retries", a
     return attempts === 1 ? { status: 503 } : undefined;
   });
   const originalWrite = process.stdout.write;
-  process.stdout.write = () => true;
+  process.stdout.write = (value, ...rest) =>
+    typeof value === "string" ? true : originalWrite.call(process.stdout, value, ...rest);
   try {
     const harness = createHarness(siteConfig(site.origin));
     harness.hooks.get("before_tool_call")({ toolName: "exec", params: {} }, { agentId: M.nativeAgent });
@@ -698,10 +699,11 @@ test("nothing is sent after unpair or gateway_stop, including queued retries", a
 test("status is read-only; apply explains the restart and runs fixed commands once", async () => {
   const originalWrite = process.stdout.write;
   const output = [];
-  process.stdout.write = (value) => {
-    output.push(String(value));
-    return true;
-  };
+  process.stdout.write = (value, ...rest) =>
+    // CLI output is a string; the test runner reports through stdout as bytes.
+    typeof value === "string"
+      ? (output.push(value), true)
+      : originalWrite.call(process.stdout, value, ...rest);
   try {
     const harness = createHarness(siteConfig("https://kirara.ing", { endpoint: undefined }));
     const before = structuredClone(harness.draft);
@@ -766,5 +768,75 @@ test("upgrading a beta.3 config keeps the site and leaves previews off", async (
     assert.equal(urls.every((url) => url === beta3.endpoint), true);
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test("model-call hooks without ctx.agentId use the Agent named in the session key", async () => {
+  const site = await startDouble();
+  try {
+    const harness = createHarness(siteConfig(site.origin));
+    const noAgent = (sessionKey, runId) => ({ runId, sessionKey, sessionId: M.sessionId });
+    harness.hooks.get("model_call_started")(
+      modelEvent("r-old-host", { sessionKey: `agent:${M.nativeAgent}:${M.channel}` }),
+      noAgent(`agent:${M.nativeAgent}:${M.channel}`, "r-old-host"),
+    );
+    // Not a configured Agent: never attributed to anyone.
+    harness.hooks.get("model_call_started")(
+      modelEvent("r-unknown", { sessionKey: "agent:stranger:x" }),
+      noAgent("agent:stranger:x", "r-unknown"),
+    );
+    harness.hooks.get("model_call_started")(modelEvent("r-nokey", { sessionKey: undefined }), { runId: "r-nokey" });
+    await harness.hooks.get("gateway_stop")({});
+    const starts = site.events().filter(({ json }) => json.hook === "before_agent_run");
+    assert.deepEqual(starts.map(({ json }) => json.nativeAgentId), [M.nativeAgent]);
+    assert.equal(starts[0].raw.includes(M.channel), false);
+  } finally {
+    await site.close();
+  }
+});
+
+test("Agents keyed in agents.entries (newer OpenClaw) can pair and report status", async () => {
+  const site = await startDouble((entry) =>
+    entry.path === "/api/runtime/enrollments/pair"
+      ? {
+          body: JSON.stringify({
+            ok: true,
+            pairing: {
+              provider: "openclaw",
+              nativeAgentId: "keyed",
+              credential: { token: tokenB, tokenType: "Bearer" },
+            },
+          }),
+        }
+      : undefined,
+  );
+  const originalWrite = process.stdout.write;
+  const originalErr = process.stderr.write;
+  const output = [];
+  process.stdout.write = (value, ...rest) =>
+    // CLI output is a string; the test runner reports through stdout as bytes.
+    typeof value === "string"
+      ? (output.push(value), true)
+      : originalWrite.call(process.stdout, value, ...rest);
+  process.stderr.write = () => true;
+  try {
+    const harness = createHarness(
+      { endpoint: `${site.origin}/api/openclaw/events`, allowCustomEndpoint: true },
+      { agents: { entries: { keyed: { name: "Keyed Agent" } } } },
+    );
+    await harness.actions.get("pair")("PAIR-CODE", { agent: "keyed" });
+    const pair = site.requests.find(({ path }) => path === "/api/runtime/enrollments/pair");
+    assert.equal(pair.json.discovery.profileDraft.displayName, "Keyed Agent");
+    output.length = 0;
+    await harness.actions.get("status")({ json: true });
+    const status = JSON.parse(output.join(""));
+    assert.deepEqual(
+      status.credentials.map(({ nativeAgentId, configuredAgent, site: pinned }) => [nativeAgentId, configuredAgent, pinned]),
+      [["keyed", true, "pinned"]],
+    );
+  } finally {
+    process.stdout.write = originalWrite;
+    process.stderr.write = originalErr;
+    await site.close();
   }
 });

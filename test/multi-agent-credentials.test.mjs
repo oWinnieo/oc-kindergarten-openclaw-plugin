@@ -183,10 +183,11 @@ test("pairing, rotation, and unpair update only the selected Agent", async () =>
     const nativeAgentId = request.discovery.nativeAgentId;
     return pairingResponse(nativeAgentId, issued.get(nativeAgentId));
   };
-  process.stdout.write = (value) => {
-    output.push(String(value));
-    return true;
-  };
+  process.stdout.write = (value, ...rest) =>
+    // CLI output is a string; the test runner reports through stdout as bytes.
+    typeof value === "string"
+      ? (output.push(value), true)
+      : originalWrite.call(process.stdout, value, ...rest);
 
   try {
     const pair = harness.actions.action("pair");
@@ -255,10 +256,11 @@ test("status reports redacted per-Agent presence and restart state", () => {
   });
   const originalWrite = process.stdout.write;
   const output = [];
-  process.stdout.write = (value) => {
-    output.push(String(value));
-    return true;
-  };
+  process.stdout.write = (value, ...rest) =>
+    // CLI output is a string; the test runner reports through stdout as bytes.
+    typeof value === "string"
+      ? (output.push(value), true)
+      : originalWrite.call(process.stdout, value, ...rest);
 
   try {
     const status = harness.actions.action("status");
@@ -361,10 +363,11 @@ test("apply restarts the Gateway, verifies readiness, and reports applied withou
   });
   const originalWrite = process.stdout.write;
   const output = [];
-  process.stdout.write = (value) => {
-    output.push(String(value));
-    return true;
-  };
+  process.stdout.write = (value, ...rest) =>
+    // CLI output is a string; the test runner reports through stdout as bytes.
+    typeof value === "string"
+      ? (output.push(value), true)
+      : originalWrite.call(process.stdout, value, ...rest);
 
   try {
     await harness.actions.action("apply")({ json: true });
@@ -417,10 +420,11 @@ test("apply records a redacted restart_failed result that can be retried safely"
   });
   const originalWrite = process.stdout.write;
   const output = [];
-  process.stdout.write = (value) => {
-    output.push(String(value));
-    return true;
-  };
+  process.stdout.write = (value, ...rest) =>
+    // CLI output is a string; the test runner reports through stdout as bytes.
+    typeof value === "string"
+      ? (output.push(value), true)
+      : originalWrite.call(process.stdout, value, ...rest);
 
   try {
     await harness.actions.action("apply")({ json: true });
@@ -482,7 +486,8 @@ test("apply safely retries a previous restart_failed state and preserves all cre
     },
   });
   const originalWrite = process.stdout.write;
-  process.stdout.write = () => true;
+  process.stdout.write = (value, ...rest) =>
+    typeof value === "string" ? true : originalWrite.call(process.stdout, value, ...rest);
 
   try {
     await harness.actions.action("apply")({ json: true });
@@ -829,10 +834,11 @@ test("beta.2 single credential migrates explicitly without reissue and survives 
     }
     return new Response(JSON.stringify({ ok: true }), { status: 202 });
   };
-  process.stdout.write = (value) => {
-    output.push(String(value));
-    return true;
-  };
+  process.stdout.write = (value, ...rest) =>
+    // CLI output is a string; the test runner reports through stdout as bytes.
+    typeof value === "string"
+      ? (output.push(value), true)
+      : originalWrite.call(process.stdout, value, ...rest);
 
   try {
     // Gateway start alone no longer migrates anything.
@@ -904,7 +910,8 @@ test("a pairing and independent Gateways reuse the runtime ID but emit unique ev
     if (String(url).endsWith("/pair")) return pairingResponse("main", tokenA);
     return new Response(JSON.stringify({ ok: true }), { status: 200 });
   };
-  process.stdout.write = () => true;
+  process.stdout.write = (value, ...rest) =>
+    typeof value === "string" ? true : originalWrite.call(process.stdout, value, ...rest);
 
   try {
     await cli.actions.action("pair")("PAIR", { agent: "main" });
@@ -942,7 +949,11 @@ test("an upgraded scoped credential waits for its original runtime ID without us
     requestCount += 1;
     return new Response(JSON.stringify({ ok: true }), { status: 200 });
   };
-  process.stdout.write = (value) => { output.push(String(value)); return true; };
+  process.stdout.write = (value, ...rest) =>
+    // CLI output is a string; the test runner reports through stdout as bytes.
+    typeof value === "string"
+      ? (output.push(value), true)
+      : originalWrite.call(process.stdout, value, ...rest);
   try {
     await gateway.hooks.get("gateway_start")({ port: 18789 });
     await gateway.actions.action("status")({ json: true });

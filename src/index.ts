@@ -509,6 +509,45 @@ function routingContext(
   };
 }
 
+// OpenClaw 2026.7 lists Agents in agents.list; later releases key them in
+// agents.entries. Read both, never write either.
+function configuredAgentList(root: unknown): { id: string; name?: string }[] {
+  const agents =
+    typeof root === "object" && root !== null
+      ? (root as { agents?: { list?: unknown; entries?: unknown } }).agents
+      : undefined;
+  const found = new Map<string, { id: string; name?: string }>();
+  const add = (id: unknown, value: unknown) => {
+    if (typeof id !== "string" || !id.trim()) return;
+    const name =
+      typeof value === "object" && value !== null && typeof (value as { name?: unknown }).name === "string"
+        ? (value as { name: string }).name
+        : undefined;
+    found.set(id.trim(), { id: id.trim(), ...(name ? { name } : {}) });
+  };
+  if (Array.isArray(agents?.list)) {
+    for (const agent of agents.list) {
+      if (typeof agent === "object" && agent !== null) add((agent as { id?: unknown }).id, agent);
+    }
+  }
+  if (typeof agents?.entries === "object" && agents.entries !== null && !Array.isArray(agents.entries)) {
+    for (const [id, value] of Object.entries(agents.entries)) add(id, value);
+  }
+  return [...found.values()];
+}
+
+// Session keys look like agent:<agentId>:<rest>. Some hosts omit ctx.agentId
+// on model-call hooks; the Agent is then read from the key, in memory only,
+// and only when it names a configured Agent.
+function agentIdFromSessionKey(
+  sessionKey: string | undefined,
+  configured: ReadonlySet<string>,
+): string | undefined {
+  const match = sessionKey ? /^agent:([^:]+):/.exec(sessionKey) : null;
+  const agentId = match?.[1];
+  return agentId && configured.has(agentId) ? agentId : undefined;
+}
+
 type GatewayActivationState =
   NonNullable<BridgeConfig["gatewayActivation"]>["state"];
 
@@ -968,6 +1007,16 @@ const plugin = {
       legacyMigrationPromise = undefined;
     };
     applyConfig(ownConfig);
+    const localAgentIds = new Set(configuredAgentList(api.config).map((agent) => agent.id));
+    const routed = (
+      ctx: { agentId?: string; sessionKey?: string; runId?: string } | undefined,
+      overrides: { runId?: string; sessionKey?: string } = {},
+    ): HookContext => {
+      const context = routingContext(ctx, overrides);
+      if (context.agentId) return context;
+      const agentId = agentIdFromSessionKey(context.sessionKey, localAgentIds);
+      return agentId ? { ...context, agentId } : context;
+    };
     const sessionClassroomAgentMap = new Map<string, string>();
     const sessionNativeAgentMap = new Map<string, string>();
     const seenNativeAgentIds = new Set<string>();
@@ -1154,13 +1203,7 @@ const plugin = {
     };
 
     const configuredLocalNativeAgentIds = () =>
-      [
-        ...new Set(
-          (api.config.agents?.list ?? [])
-            .map((agent) => agent.id?.trim())
-            .filter((agentId): agentId is string => Boolean(agentId)),
-        ),
-      ];
+      configuredAgentList(api.config).map((agent) => agent.id);
 
     // First initialization: writes only plugins.entries.kirara.config.runtimeInstanceId.
     const getRuntimeInstanceId = async (): Promise<string> => {
@@ -1962,13 +2005,9 @@ const plugin = {
             const currentConfig = {
               ...(currentEntry?.config ?? {}),
             } as BridgeConfig;
-            const configuredAgentIds = (
-              Array.isArray(openClawConfig.agents?.list)
-                ? openClawConfig.agents.list
-                : []
-            )
-              .map((agent) => agent.id?.trim())
-              .filter((agentId): agentId is string => Boolean(agentId));
+            const configuredAgentIds = configuredAgentList(openClawConfig).map(
+              (agent) => agent.id,
+            );
             printCredentialStatus(
               credentialStatusSnapshot(
                 currentConfig,
@@ -2167,10 +2206,7 @@ const plugin = {
               );
             }
             const site = endpoints;
-            const configuredAgents = Array.isArray(openClawConfig.agents?.list)
-              ? openClawConfig.agents.list
-              : [];
-            const configuredAgent = configuredAgents.find(
+            const configuredAgent = configuredAgentList(openClawConfig).find(
               (agent) => agent.id === nativeAgentId,
             );
             if (!configuredAgent) {
@@ -2410,7 +2446,7 @@ const plugin = {
 
     api.on("model_call_started", (event, ctx) => {
       const run = trackRun(
-        routingContext(ctx, { runId: event.runId, sessionKey: event.sessionKey }),
+        routed(ctx, { runId: event.runId, sessionKey: event.sessionKey }),
       );
       if (!run) return;
       run.modelCalls += 1;
@@ -2419,7 +2455,7 @@ const plugin = {
 
     api.on("model_call_ended", (event, ctx) => {
       const run = existingRun(
-        routingContext(ctx, { runId: event.runId, sessionKey: event.sessionKey }),
+        routed(ctx, { runId: event.runId, sessionKey: event.sessionKey }),
       );
       if (!run) return;
       run.modelCalls = Math.max(0, run.modelCalls - 1);
@@ -2429,7 +2465,7 @@ const plugin = {
     });
 
     api.on("before_tool_call", (event, ctx) => {
-      const context = routingContext(ctx, { runId: event.runId ?? ctx.runId });
+      const context = routed(ctx, { runId: event.runId ?? ctx.runId });
       const run = trackRun(context);
       if (run) {
         run.tools += 1;
@@ -2441,7 +2477,7 @@ const plugin = {
     });
 
     api.on("after_tool_call", (event, ctx) => {
-      const context = routingContext(ctx, { runId: event.runId ?? ctx.runId });
+      const context = routed(ctx, { runId: event.runId ?? ctx.runId });
       const run = existingRun(context);
       void emit("after_tool_call", run?.context ?? context, {
         toolCategory: toolCategory(event.toolName),
@@ -2459,7 +2495,7 @@ const plugin = {
     // operator also sets plugins.entries.kirara.hooks.allowConversationAccess.
     if (previewOptIn) {
       api.on("agent_end", async (event, ctx) => {
-        const context = routingContext(ctx, { runId: event.runId ?? ctx.runId });
+        const context = routed(ctx, { runId: event.runId ?? ctx.runId });
         const run = existingRun(context);
         if (run) dropRun(run);
         const success = event.success === true;
@@ -2481,13 +2517,13 @@ const plugin = {
     api.on("message_sending", (_event, ctx) => {
       // Message hooks may omit agentId. Skipping an unresolvable hook keeps
       // one Agent's delivery state from being assigned to another Agent.
-      const context = routingContext(ctx);
+      const context = routed(ctx);
       if (!hasRoutableAgentIdentity(context)) return;
       void emit("message_sending", context, {});
     });
 
     api.on("message_sent", (event, ctx) => {
-      const context = routingContext(ctx, { sessionKey: event.sessionKey });
+      const context = routed(ctx, { sessionKey: event.sessionKey });
       if (!hasRoutableAgentIdentity(context)) return;
       void emit("message_sent", context, {
         success: event.success === true,

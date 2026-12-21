@@ -92,10 +92,11 @@ test("pair exchanges the one-time code and persists the scoped credential", asyn
       { status: 200, headers: { "content-type": "application/json" } },
     );
   };
-  process.stdout.write = (value) => {
-    output.push(String(value));
-    return true;
-  };
+  process.stdout.write = (value, ...rest) =>
+    // CLI output is a string; the test runner reports through stdout as bytes.
+    typeof value === "string"
+      ? (output.push(value), true)
+      : originalWrite.call(process.stdout, value, ...rest);
 
   try {
     plugin.register({

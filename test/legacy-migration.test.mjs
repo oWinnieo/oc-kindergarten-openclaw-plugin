@@ -100,10 +100,11 @@ async function capture(callback) {
     });
     return new Response(JSON.stringify({ ok: true }), { status: 202 });
   };
-  process.stdout.write = (value) => {
-    output.push(String(value));
-    return true;
-  };
+  process.stdout.write = (value, ...rest) =>
+    // CLI output is a string; the test runner reports through stdout as bytes.
+    typeof value === "string"
+      ? (output.push(value), true)
+      : originalWrite.call(process.stdout, value, ...rest);
   try {
     await callback();
   } finally {
