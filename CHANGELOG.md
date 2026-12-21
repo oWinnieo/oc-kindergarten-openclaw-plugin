@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.0-beta.1 (2026-12-21)
+
+- Rename the package to @kirara/openclaw and use kirara for the plugin ID and CLI command.
+- The new configuration is independent. Pair again with owner approval and web confirmation.
+
 ## 0.5.0-beta.5 (2026-12-04)
 
 - Persist the installation runtime instance ID across CLI and Gateway processes and keep event IDs unique across restarts.

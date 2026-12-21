@@ -1,7 +1,7 @@
 # Security
 
 Do not report vulnerabilities through public issues during the private beta.
-Contact the OC Kindergarten operator through the private beta channel.
+Contact the Kirara operator through the private beta channel.
 
 The plugin stores a scoped runtime credential in the sensitive `token` field of
 the OpenClaw plugin configuration. Never paste that value into chat, logs,

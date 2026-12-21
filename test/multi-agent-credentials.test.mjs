@@ -39,7 +39,7 @@ function commandHarness() {
   return {
     program: {
       command(name) {
-        assert.equal(name, "kindergarten");
+        assert.equal(name, "kirara");
         return root;
       },
     },
@@ -73,7 +73,7 @@ function createHarness({
     },
     plugins: {
       entries: {
-        "oc-kindergarten-bridge": {
+        "kirara": {
           enabled: true,
           config: structuredClone(draftConfig),
         },
@@ -128,7 +128,7 @@ function createHarness({
 }
 
 function bridgeConfig(harness) {
-  return harness.draft.plugins.entries["oc-kindergarten-bridge"].config;
+  return harness.draft.plugins.entries["kirara"].config;
 }
 
 function pairingResponse(nativeAgentId, token) {
@@ -313,7 +313,7 @@ test("Gateway start changes restart_required to applied without requesting anoth
     harness.afterWrites.some(
       ({ mode, reason }) =>
         mode === "none" &&
-        reason === "OC Kindergarten Gateway activation confirmed",
+        reason === "Kirara Gateway activation confirmed",
     ),
     true,
   );
@@ -430,7 +430,7 @@ test("apply records a redacted restart_failed result that can be retried safely"
   const rendered = output.join("\n");
   const result = JSON.parse(rendered);
   assert.equal(result.ok, false);
-  assert.equal(result.retryCommand, "openclaw kindergarten apply");
+  assert.equal(result.retryCommand, "openclaw kirara apply");
   assert.equal(result.secretsRedacted, true);
   assert.equal(
     [tokenA, tokenB, leakedOutput].some((secret) =>

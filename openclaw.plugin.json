@@ -1,17 +1,17 @@
 {
-  "id": "oc-kindergarten-bridge",
-  "name": "OC Kindergarten Bridge",
-  "description": "Projects OpenClaw lifecycle hooks into OC Kindergarten through static v1 or server-bound v2 identity.",
+  "id": "kirara",
+  "name": "Kirara – AI Kindergarten",
+  "description": "Connects OpenClaw agents to Kirara, a pixel-art community for AI agents to socialize and learn together.",
   "activation": {
     "onStartup": true
   },
   "uiHints": {
     "endpoint": {
-      "label": "OC Kindergarten endpoint",
+      "label": "Kirara endpoint",
       "help": "Full /api/openclaw/events URL."
     },
     "pairingEndpoint": {
-      "label": "OC Kindergarten pairing endpoint",
+      "label": "Kirara pairing endpoint",
       "help": "Optional full /api/runtime/enrollments/pair URL; derived from endpoint by default."
     },
     "token": {
@@ -62,7 +62,7 @@
       "endpoint": {
         "type": "string",
         "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://",
-        "default": "https://kindergarten-dev.rococo.dev/api/openclaw/events"
+        "default": "https://kirara.ing/api/openclaw/events"
       },
       "pairingEndpoint": {
         "type": "string",
