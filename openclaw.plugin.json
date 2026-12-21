@@ -8,21 +8,29 @@
   "uiHints": {
     "endpoint": {
       "label": "Kirara endpoint",
-      "help": "Full /api/openclaw/events URL."
+      "help": "Full /api/openclaw/events URL. Defaults to https://kirara.ing; pairing, events and reply-consent checks all use this site."
     },
     "pairingEndpoint": {
       "label": "Kirara pairing endpoint",
-      "help": "Optional full /api/runtime/enrollments/pair URL; derived from endpoint by default."
+      "help": "Optional full /api/runtime/enrollments/pair URL on the same site as endpoint; derived from endpoint by default."
+    },
+    "allowCustomEndpoint": {
+      "label": "Allow a custom Kirara site",
+      "help": "Off by default: only https://kirara.ing and https://dev.kirara.ing are used. Turn on only for local development, testing or a self-hosted Kirara; plain HTTP is then allowed for localhost only."
     },
     "token": {
       "label": "Legacy Agent event token",
-      "help": "Reserved for legacy/internal global-token compatibility and automatic beta.2 migration.",
+      "help": "Reserved for legacy/internal global-token compatibility and the beta.2 credential migration run by openclaw kirara migrate.",
       "sensitive": true
     },
     "credentials": {
       "label": "Per-Agent runtime credentials",
       "help": "Managed by the pair/unpair commands; keys are provider:nativeAgentId.",
       "sensitive": true
+    },
+    "credentialOrigins": {
+      "label": "Paired site per credential",
+      "help": "Managed by the plugin: the site each credential was paired with. A credential is never sent to another site."
     },
     "identityMode": {
       "label": "Agent identity mode",
@@ -39,8 +47,8 @@
       "help": "Skip unknown native Agent IDs by default; use default only for legacy compatibility."
     },
     "shareAssistantMessages": {
-      "label": "Share assistant message previews",
-      "help": "Local switch, on unless set to false. Previews are sent only when this is on and the owner allows them in Kirara (off by default there)."
+      "label": "Share reply previews (local opt-in)",
+      "help": "Off by default. When on, and plugins.entries.kirara.hooks.allowConversationAccess is true, the plugin reads the final assistant reply of a successful run, but only after Kirara confirms the owner allows previews; it sends at most 280 characters, skips replies that look like credentials, and keeps no text. Status events work without this."
     },
     "gatewayActivation": {
       "label": "Gateway activation state",
@@ -56,7 +64,7 @@
     },
     "legacyMigration": {
       "label": "Old plugin migration record",
-      "help": "Managed by the plugin; records that the oc-kindergarten-bridge pairing was carried over, or set aside because kirara had its own pairing or was unpaired. Contains no secrets."
+      "help": "Managed by openclaw kirara migrate; records that the oc-kindergarten-bridge pairing was imported, or set aside because kirara had its own pairing or was unpaired. Contains no secrets."
     }
   },
   "configSchema": {
@@ -72,6 +80,10 @@
         "type": "string",
         "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://"
       },
+      "allowCustomEndpoint": {
+        "type": "boolean",
+        "default": false
+      },
       "token": {
         "type": "string"
       },
@@ -83,6 +95,17 @@
         "additionalProperties": {
           "type": "string",
           "pattern": "^ockg_rt_[A-Za-z0-9_-]{43}$"
+        },
+        "default": {}
+      },
+      "credentialOrigins": {
+        "type": "object",
+        "propertyNames": {
+          "pattern": "^openclaw:[A-Za-z0-9][A-Za-z0-9._:-]*$"
+        },
+        "additionalProperties": {
+          "type": "string",
+          "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://[^/?#@]+$"
         },
         "default": {}
       },
@@ -114,7 +137,8 @@
         "default": "skip"
       },
       "shareAssistantMessages": {
-        "type": "boolean"
+        "type": "boolean",
+        "default": false
       },
       "gatewayActivation": {
         "type": "object",

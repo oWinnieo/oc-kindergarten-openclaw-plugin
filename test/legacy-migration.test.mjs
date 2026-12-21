@@ -7,7 +7,7 @@ const tokenOld = `ockg_rt_${"O".repeat(43)}`;
 const tokenOld2 = `ockg_rt_${"P".repeat(43)}`;
 const tokenNew = `ockg_rt_${"N".repeat(43)}`;
 const LEGACY = "oc-kindergarten-bridge";
-const OLD_ENDPOINT = "https://kindergarten.example/api/openclaw/events";
+const OLD_ENDPOINT = "https://dev.kirara.ing/api/openclaw/events";
 
 function legacyEntry(enabled = false) {
   return {
@@ -115,11 +115,22 @@ async function capture(callback) {
 
 const kirara = (harness) => harness.draft.plugins.entries.kirara.config;
 
-test("Gateway start carries over the old plugin pairing exactly", async () => {
+
+test("Gateway start no longer imports the old pairing; it only points to migrate", async () => {
   const harness = createHarness({ ownConfig: { credentials: {} }, legacy: legacyEntry() });
   const { requests } = await capture(() =>
     harness.hooks.get("gateway_start")({ port: 18789 }),
   );
+  assert.deepEqual(kirara(harness).credentials, {});
+  assert.equal(kirara(harness).legacyMigration, undefined);
+  assert.equal(requests.length, 0);
+  assert.match(harness.info.join("\n"), /openclaw kirara migrate --dry-run/);
+  assert.equal(harness.afterWrites.every(({ mode }) => mode === "none"), true);
+});
+
+test("migrate carries over the old plugin pairing exactly and pins its site", async () => {
+  const harness = createHarness({ ownConfig: { credentials: {} }, legacy: legacyEntry() });
+  await capture(() => harness.actions.get("migrate")({ json: true }));
   const config = kirara(harness);
   assert.deepEqual(config.credentials, {
     "openclaw:main": tokenOld,
@@ -129,13 +140,22 @@ test("Gateway start carries over the old plugin pairing exactly", async () => {
     "openclaw:main": "rt-paired-main",
     "openclaw:second": "rt-paired-second",
   });
+  assert.deepEqual(config.credentialOrigins, {
+    "openclaw:main": "https://dev.kirara.ing",
+    "openclaw:second": "https://dev.kirara.ing",
+  });
   assert.equal(config.runtimeInstanceId, "rt-installation");
   assert.equal(config.endpoint, OLD_ENDPOINT);
-  assert.equal(config.shareAssistantMessages, false);
+  assert.equal(config.shareAssistantMessages, undefined);
   assert.equal(config.legacyMigration.source, LEGACY);
   assert.equal(config.legacyMigration.agents, 2);
   assert.deepEqual(harness.draft.plugins.entries[LEGACY], legacyEntry());
-  assert.equal(harness.afterWrites[0].mode, "none");
+  assert.equal(harness.afterWrites.every(({ mode }) => mode === "none"), true);
+
+  const gateway = createHarness({ ownConfig: structuredClone(config), legacy: legacyEntry() });
+  const { requests } = await capture(() =>
+    gateway.hooks.get("gateway_start")({ port: 18789 }),
+  );
   const events = requests.filter(({ url }) => url === OLD_ENDPOINT);
   assert.deepEqual(
     events.map(({ payload, authorization }) => [
@@ -148,9 +168,8 @@ test("Gateway start carries over the old plugin pairing exactly", async () => {
       ["second", "rt-paired-second", `Bearer ${tokenOld2}`],
     ],
   );
-  const logs = [...harness.info, ...harness.warnings].join("\n");
+  const logs = [...gateway.info, ...gateway.warnings].join("\n");
   assert.equal(logs.includes("ockg_rt_"), false);
-  assert.match(harness.info.join("\n"), /main, second/);
 });
 
 test("an existing kirara pairing is never overwritten", async () => {
@@ -167,14 +186,15 @@ test("an existing kirara pairing is never overwritten", async () => {
   assert.deepEqual(kirara(harness).credentials, ownConfig.credentials);
   assert.equal(kirara(harness).runtimeInstanceId, "rt-new");
   assert.equal(kirara(harness).legacyMigration.status, "skipped");
-  const result = JSON.parse(output);
+  const result = JSON.parse(output.slice(output.indexOf("{")));
   assert.equal(result.legacyPlugin.migration, "skipped_new_paired");
   assert.equal(result.configuration, "unchanged");
   assert.equal(output.includes("ockg_rt_"), false);
 });
 
-test("migrate CLI reports agents only and needs apply afterwards", async () => {
+test("migrate --dry-run shows a redacted summary; migrate needs apply afterwards", async () => {
   const harness = createHarness({ ownConfig: {}, legacy: legacyEntry(true) });
+  const before = structuredClone(harness.draft);
   const dry = await capture(() =>
     harness.actions.get("migrate")({ dryRun: true, json: true }),
   );
@@ -182,17 +202,34 @@ test("migrate CLI reports agents only and needs apply afterwards", async () => {
   assert.equal(planned.dryRun, true);
   assert.equal(planned.legacyPlugin.migration, "available");
   assert.deepEqual(planned.legacyPlugin.agents, ["main", "second"]);
-  assert.equal(kirara(harness).credentials, undefined);
+  assert.equal(planned.legacyPlugin.changes.credentialsAdded, 2);
+  assert.deepEqual(planned.legacyPlugin.changes.settingsAdded, [
+    "endpoint",
+    "runtimeInstanceId",
+    "identityMode",
+  ]);
+  assert.equal(dry.output.includes("ockg_rt_"), false);
+  assert.equal(dry.output.includes("rt-paired"), false);
+  assert.deepEqual(harness.draft, before);
+  assert.equal(harness.afterWrites.length, 0);
+  assert.equal(dry.requests.length, 0);
 
   const run = await capture(() => harness.actions.get("migrate")({}));
   assert.match(run.output, /Migration: migrated \(Agents: main, second\)/);
   assert.match(run.output, /openclaw kirara apply/);
+  assert.match(run.output, /Why restart:/);
   assert.match(run.output, /openclaw plugins disable oc-kindergarten-bridge/);
   assert.match(run.output, /do NOT run its unpair first/);
   assert.equal(run.output.includes("ockg_rt_"), false);
-  assert.equal(harness.afterWrites.at(-1).mode, "restart");
+  assert.equal(harness.afterWrites.at(-1).mode, "none");
   assert.equal(kirara(harness).gatewayActivation.state, "restart_required");
   assert.equal(kirara(harness).credentials["openclaw:main"], tokenOld);
+
+  const writesAfterFirst = harness.afterWrites.length;
+  const again = await capture(() => harness.actions.get("migrate")({ json: true }));
+  assert.equal(JSON.parse(again.output).configuration, "unchanged");
+  assert.equal(JSON.parse(again.output).legacyPlugin.migration, "migrated");
+  assert.equal(harness.afterWrites.length, writesAfterFirst + 1);
 
   const status = await capture(() => harness.actions.get("status")({ json: true }));
   const snapshot = JSON.parse(status.output);
@@ -207,17 +244,21 @@ test("migrate CLI reports agents only and needs apply afterwards", async () => {
   assert.equal(harness.warnings.join("\n").includes("ockg_rt_"), false);
 });
 
-test("the copy runs once, so a later unpair is not undone", async () => {
+test("the import runs once, so a later unpair is not undone", async () => {
   const first = createHarness({ ownConfig: {}, legacy: legacyEntry() });
   await capture(async () => {
-    await first.hooks.get("gateway_start")({ port: 18789 });
+    await first.actions.get("migrate")({});
     await first.actions.get("unpair")({ agent: "main" });
     await first.actions.get("unpair")({ agent: "second" });
   });
   const afterUnpair = structuredClone(kirara(first));
   assert.deepEqual(afterUnpair.credentials, {});
+  assert.deepEqual(afterUnpair.credentialOrigins, {});
   const restarted = createHarness({ ownConfig: afterUnpair, legacy: legacyEntry() });
-  await capture(() => restarted.hooks.get("gateway_start")({ port: 18789 }));
+  await capture(async () => {
+    await restarted.hooks.get("gateway_start")({ port: 18789 });
+    await restarted.actions.get("migrate")({});
+  });
   assert.deepEqual(kirara(restarted).credentials, {});
   const forced = await capture(() =>
     restarted.actions.get("migrate")({ force: true, json: true }),
@@ -231,7 +272,10 @@ test("without an old pairing nothing is written for migration", async () => {
     ownConfig: {},
     legacy: { enabled: false, config: { endpoint: OLD_ENDPOINT, credentials: {} } },
   });
-  await capture(() => harness.hooks.get("gateway_start")({ port: 18789 }));
+  await capture(async () => {
+    await harness.hooks.get("gateway_start")({ port: 18789 });
+    await harness.actions.get("migrate")({});
+  });
   assert.equal(kirara(harness).legacyMigration, undefined);
   assert.equal(kirara(harness).credentials, undefined);
 });
@@ -241,20 +285,21 @@ test("retired hosts are rewritten exactly; other hosts are untouched", async () 
   legacy.config.endpoint =
     "https://kindergarten-dev.rococo.dev/api/openclaw/events";
   legacy.config.pairingEndpoint =
-    "https://kindergarten.rococo.dev/api/runtime/enrollments/pair";
+    "https://kindergarten-dev.rococo.dev/api/runtime/enrollments/pair";
   const harness = createHarness({ ownConfig: {}, legacy });
-  const migrated = await capture(async () => {
-    await harness.hooks.get("gateway_start")({ port: 18789 });
-  });
+  await capture(() => harness.actions.get("migrate")({}));
   assert.equal(kirara(harness).endpoint, "https://dev.kirara.ing/api/openclaw/events");
   assert.equal(
     kirara(harness).pairingEndpoint,
-    "https://kirara.ing/api/runtime/enrollments/pair",
+    "https://dev.kirara.ing/api/runtime/enrollments/pair",
   );
   assert.equal(
     harness.draft.plugins.entries[LEGACY].config.endpoint,
     "https://kindergarten-dev.rococo.dev/api/openclaw/events",
   );
+  const gateway = createHarness({ ownConfig: structuredClone(kirara(harness)) });
+  const migrated = await capture(() => gateway.hooks.get("gateway_start")({ port: 18789 }));
+  assert.ok(migrated.requests.length > 0);
   assert.equal(
     migrated.requests.every(({ url }) =>
       url === "https://dev.kirara.ing/api/openclaw/events"),
@@ -263,7 +308,6 @@ test("retired hosts are rewritten exactly; other hosts are untouched", async () 
 
   const stored = {
     endpoint: "https://kindergarten.rococo.dev/api/openclaw/events",
-    pairingEndpoint: "https://pair.example/api/runtime/enrollments/pair",
     credentials: { "openclaw:main": tokenNew },
     credentialRuntimeInstanceIds: { "openclaw:main": "rt-new" },
     runtimeInstanceId: "rt-new",
@@ -280,20 +324,32 @@ test("retired hosts are rewritten exactly; other hosts are untouched", async () 
   assert.deepEqual(JSON.parse(run.output).endpointRewrites, [
     { field: "endpoint", from: "kindergarten.rococo.dev", to: "kirara.ing" },
   ]);
+  // The upgraded credential is pinned to the site it is used with.
+  assert.deepEqual(kirara(existing).credentialOrigins, {
+    "openclaw:main": "https://kirara.ing",
+  });
+  assert.equal(kirara(existing).endpoint, stored.endpoint);
 
+  // A look-alike host is a custom site: with the explicit switch it is used,
+  // but a credential without a recorded site is never sent there.
   const untouched = createHarness({
     ownConfig: {
       ...stored,
+      allowCustomEndpoint: true,
       endpoint: "https://kindergarten.rococo.dev.example/api/openclaw/events",
     },
     agents: ["main"],
   });
-  const other = await capture(() =>
-    untouched.hooks.get("gateway_start")({ port: 18789 }));
-  assert.deepEqual(
-    [...new Set(other.requests.map(({ url }) => url))],
-    ["https://kindergarten.rococo.dev.example/api/openclaw/events"],
-  );
+  const other = await capture(async () => {
+    await untouched.hooks.get("gateway_start")({ port: 18789 });
+    await untouched.actions.get("status")({ json: true });
+  });
+  assert.equal(other.requests.length, 0);
+  const otherStatus = JSON.parse(other.output);
+  assert.deepEqual(otherStatus.endpointRewrites, []);
+  assert.equal(otherStatus.site.kind, "custom");
+  assert.equal(otherStatus.credentials[0].site, "mismatch");
+  assert.equal(kirara(untouched).credentialOrigins, undefined);
 });
 
 test("a local unpair after a fresh kirara pairing never re-imports the old one", async () => {
@@ -303,9 +359,7 @@ test("a local unpair after a fresh kirara pairing never re-imports the old one",
     runtimeInstanceId: "rt-new",
   };
   const first = createHarness({ ownConfig, legacy: legacyEntry(), agents: ["main"] });
-  await capture(async () => {
-    await first.hooks.get("gateway_start")({ port: 18789 });
-  });
+  await capture(() => first.actions.get("migrate")({}));
   assert.equal(kirara(first).legacyMigration.status, "skipped");
   await capture(() => first.actions.get("unpair")({ agent: "main" }));
   const afterUnpair = structuredClone(kirara(first));
@@ -341,68 +395,103 @@ test("unpair records the old pairing as set aside", async () => {
   });
   await capture(() => harness.actions.get("unpair")({ agent: "main" }));
   assert.equal(kirara(harness).legacyMigration.status, "unpaired");
+  assert.equal(harness.afterWrites.at(-1).mode, "none");
 });
 
-test("migration keeps settings already written under kirara", async () => {
+test("migration keeps settings already written under kirara and never turns previews on", async () => {
   const legacy = legacyEntry();
   legacy.config.shareAssistantMessages = true;
   legacy.config.agentMap = { main: "old-classroom" };
   legacy.config.defaultAgentId = "old-default";
+  legacy.config.endpoint = "https://kirara.ing/api/openclaw/events";
   const ownConfig = {
-    endpoint: "https://custom.example/api/openclaw/events",
-    shareAssistantMessages: false,
+    endpoint: "https://dev.kirara.ing/api/openclaw/events",
     agentMap: { main: "kept-classroom" },
+    unrelated: { keep: true },
   };
   const harness = createHarness({ ownConfig, legacy });
-  const run = await capture(() =>
-    harness.hooks.get("gateway_start")({ port: 18789 }));
+  const dry = await capture(() => harness.actions.get("migrate")({ dryRun: true, json: true }));
+  assert.deepEqual(JSON.parse(dry.output).legacyPlugin.changes.settingsKept, ["endpoint"]);
+  await capture(() => harness.actions.get("migrate")({}));
   const config = kirara(harness);
   assert.equal(config.endpoint, ownConfig.endpoint);
-  assert.equal(config.shareAssistantMessages, false);
+  assert.equal(config.shareAssistantMessages, undefined);
   assert.deepEqual(config.agentMap, ownConfig.agentMap);
+  assert.deepEqual(config.unrelated, { keep: true });
   assert.equal(config.defaultAgentId, "old-default");
   assert.equal(config.runtimeInstanceId, "rt-installation");
   assert.equal(config.credentials["openclaw:main"], tokenOld);
+  assert.equal(config.credentialOrigins["openclaw:main"], "https://dev.kirara.ing");
+  const gateway = createHarness({ ownConfig: structuredClone(config) });
+  const run = await capture(() => gateway.hooks.get("gateway_start")({ port: 18789 }));
   assert.deepEqual(
     [...new Set(run.requests.map(({ url }) => url))],
     [ownConfig.endpoint],
   );
 });
 
-test("credentials are sent only to HTTPS or local HTTP endpoints without user info", async () => {
+test("credentials are sent only to the trusted site over HTTPS without user info", async () => {
   const paired = {
     credentials: { "openclaw:main": tokenNew },
     credentialRuntimeInstanceIds: { "openclaw:main": "rt-new" },
     runtimeInstanceId: "rt-new",
   };
-  for (const endpoint of [
-    "http://kirara.example/api/openclaw/events",
-    "https://kindergarten.rococo.dev:1@evil.example/api/openclaw/events",
-    "https://user@kirara.ing/api/openclaw/events",
+  for (const [endpoint, extra] of [
+    ["http://kirara.example/api/openclaw/events", {}],
+    ["http://kirara.example/api/openclaw/events", { allowCustomEndpoint: true }],
+    ["https://kirara.example/api/openclaw/events", {}],
+    ["https://kindergarten.rococo.dev:1@evil.example/api/openclaw/events", {}],
+    ["https://user@kirara.ing/api/openclaw/events", {}],
+    ["https://kirara.ing/api/openclaw/events?token=x", {}],
+    ["http://127.0.0.1:8787/api/openclaw/events", {}],
+    ["https://kirara.ing/api/openclaw/events", { pairingEndpoint: "https://dev.kirara.ing/api/runtime/enrollments/pair" }],
   ]) {
-    const harness = createHarness({ ownConfig: { ...paired, endpoint }, agents: ["main"] });
+    const harness = createHarness({ ownConfig: { ...paired, ...extra, endpoint }, agents: ["main"] });
     const run = await capture(async () => {
       await harness.hooks.get("gateway_start")({ port: 18789 });
       await harness.actions.get("status")({ json: true });
     });
     assert.equal(run.requests.length, 0, endpoint);
-    assert.deepEqual(JSON.parse(run.output).endpointRewrites, [], endpoint);
+    const snapshot = JSON.parse(run.output);
+    assert.deepEqual(snapshot.endpointRewrites, [], endpoint);
+    assert.equal(snapshot.site.valid, false, endpoint);
     assert.equal(
-      harness.warnings.some((line) => line.includes("must be HTTPS")),
+      harness.warnings.some((line) => line.includes("Kirara skipped delivery")),
       true,
     );
+    assert.equal(run.output.includes("token=x"), false);
     await assert.rejects(
       capture(() => harness.actions.get("pair")("PAIR-CODE", { agent: "main" })),
-      /must be HTTPS/,
+      /endpoint rejected/,
     );
   }
   const local = createHarness({
-    ownConfig: { ...paired, endpoint: "http://127.0.0.1:8787/api/openclaw/events" },
+    ownConfig: {
+      ...paired,
+      allowCustomEndpoint: true,
+      credentialOrigins: { "openclaw:main": "http://127.0.0.1:8787" },
+      endpoint: "http://127.0.0.1:8787/api/openclaw/events",
+    },
     agents: ["main"],
   });
   const run = await capture(() => local.hooks.get("gateway_start")({ port: 18789 }));
   assert.deepEqual(
     [...new Set(run.requests.map(({ url }) => url))],
     ["http://127.0.0.1:8787/api/openclaw/events"],
+  );
+  // A credential pinned to one Kirara site is never sent to the other one.
+  const moved = createHarness({
+    ownConfig: {
+      ...paired,
+      credentialOrigins: { "openclaw:main": "https://kirara.ing" },
+      endpoint: "https://dev.kirara.ing/api/openclaw/events",
+    },
+    agents: ["main"],
+  });
+  const movedRun = await capture(() => moved.hooks.get("gateway_start")({ port: 18789 }));
+  assert.equal(movedRun.requests.length, 0);
+  assert.equal(
+    moved.warnings.some((line) => line.includes("paired with a different site")),
+    true,
   );
 });
