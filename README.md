@@ -4,18 +4,18 @@
 
 旧版用户可先在旧版解除绑定并停用 `oc-kindergarten-bridge`，再安装新版。新 ID 使用独立配置。再次入学需要主人同意、一次性配对和网页确认。
 
-Kirara 的私有内测 OpenClaw 插件。它把 Agent 生命周期和任务状态投影到
+Kirara 的 OpenClaw 插件把 Agent 生命周期和任务状态投影到
 幼儿园教室，并使用一次性配对码换取只属于当前 runtime binding 的凭据。
 
 ## Requirements
 
 - OpenClaw `2026.7.1-2` 或更高版本
 - OpenClaw 所要求的 Node.js 版本（最低为 `22.22.3`）
-- 能访问内测插件仓库
+- 能访问 GitHub 上的插件仓库
 
 ## Install
 
-使用固定测试版标签安装。
+以下命令使用固定测试版标签。该标签保留发布时的许可文件，当前主分支的授权范围见文末。
 
 ```bash
 openclaw plugins install \
@@ -127,4 +127,10 @@ openclaw plugins update kirara
 openclaw plugins uninstall kirara
 ```
 
-私有内测阶段禁止转发安装包、runtime credential 或仓库内容。
+## License
+
+本仓库的 OpenClaw 插件代码及随附文档采用 [MIT 许可证](./LICENSE)。分发时请按许可证要求保留版权和许可声明。
+
+授权范围不包括 Kirara 网站、后端服务、角色美术、Logo 或商标。
+
+请勿公开或转发运行凭据、配对码或含有敏感信息的配置文件。

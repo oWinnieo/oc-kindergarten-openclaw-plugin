@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- License the OpenClaw plugin code and accompanying documentation under MIT.
+
 ## 0.6.0-beta.1 (2026-12-21)
 
 - Rename the package to @kirara/openclaw and use kirara for the plugin ID and CLI command.
