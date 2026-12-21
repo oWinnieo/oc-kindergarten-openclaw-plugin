@@ -15,6 +15,7 @@ type BridgeConfig = {
   shareAssistantMessages?: boolean;
   legacyMigration?: {
     source?: "oc-kindergarten-bridge";
+    status?: "migrated" | "skipped" | "unpaired";
     migratedAt?: string;
     agents?: number;
   };
@@ -75,6 +76,9 @@ type EndpointRewrite = { field: "endpoint" | "pairingEndpoint"; from: string; to
 
 function rewriteLegacyHost(url: string): { url: string; from?: string; to?: string } {
   const match = LEGACY_HOST_RE.exec(url);
+  const authority = match ? url.slice(match[1]?.length ?? 0).split(/[/?#]/, 1)[0] : "";
+  // Userinfo would make the real host something else; validation rejects it.
+  if (authority?.includes("@")) return { url };
   const scheme = match?.[1];
   const from = match?.[2]?.toLowerCase();
   const to = from ? LEGACY_HOSTS[from] : undefined;
@@ -413,7 +417,62 @@ type LegacyMigrationState =
   | "none"
   | "available"
   | "migrated"
+  | "skipped"
   | "skipped_new_paired";
+
+const LEGACY_SETTING_KEYS = [
+  "endpoint",
+  "pairingEndpoint",
+  "token",
+  "runtimeInstanceId",
+  "identityMode",
+  "defaultAgentId",
+  "unmappedAgentPolicy",
+  "shareAssistantMessages",
+] as const;
+
+// Take pairing data from the old plugin, but settings only where the kirara
+// config (as written, without schema defaults) has none of its own.
+function mergeLegacyConfig(
+  current: BridgeConfig,
+  copied: BridgeConfig,
+  written: BridgeConfig = current,
+): BridgeConfig {
+  const merged: BridgeConfig = { ...current };
+  const target = merged as Record<string, unknown>;
+  for (const key of LEGACY_SETTING_KEYS) {
+    if (written[key] === undefined && copied[key] !== undefined) {
+      target[key] = copied[key];
+    }
+  }
+  if (
+    (!written.agentMap || Object.keys(written.agentMap).length === 0) &&
+    copied.agentMap &&
+    Object.keys(copied.agentMap).length > 0
+  ) {
+    merged.agentMap = copied.agentMap;
+  }
+  merged.credentials = { ...current.credentials, ...copied.credentials };
+  merged.credentialRuntimeInstanceIds = {
+    ...current.credentialRuntimeInstanceIds,
+    ...copied.credentialRuntimeInstanceIds,
+  };
+  return merged;
+}
+
+function isAllowedEndpoint(value: string): boolean {
+  try {
+    const url = new URL(value);
+    if (url.username || url.password) return false;
+    if (url.protocol === "https:") return true;
+    return (
+      url.protocol === "http:" &&
+      ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
+    );
+  } catch {
+    return false;
+  }
+}
 
 function legacyMigrationPlan(
   current: BridgeConfig,
@@ -431,14 +490,20 @@ function legacyMigrationPlan(
     .map((key) => nativeAgentIdFromCredentialKey(key))
     .filter((agentId): agentId is string => Boolean(agentId))
     .sort((first, second) => first.localeCompare(second));
-  const state: LegacyMigrationState =
-    current.legacyMigration && !force
-      ? "migrated"
+  const marker = current.legacyMigration;
+  const markerState: LegacyMigrationState =
+    marker && (marker.status ?? "migrated") !== "migrated" ? "skipped" : "migrated";
+  const state: LegacyMigrationState = hasPairing(current)
+    ? marker
+      ? markerState === "migrated" ? "migrated" : "skipped_new_paired"
+      : hasPairing(copied)
+        ? "skipped_new_paired"
+        : "none"
+    : marker && !force
+      ? markerState
       : !hasPairing(copied)
         ? "none"
-        : hasPairing(current)
-          ? "skipped_new_paired"
-          : "available";
+        : "available";
   return {
     state,
     copied,
@@ -543,7 +608,11 @@ const plugin = {
     let legacyPluginEnabled = startupLegacyPlan.summary.enabled;
     const config: BridgeConfig =
       startupLegacyPlan.state === "available"
-        ? { ...ownConfig, ...startupLegacyPlan.copied }
+        ? mergeLegacyConfig(
+            ownConfig,
+            startupLegacyPlan.copied,
+            (pluginEntry(api.config, PLUGIN_ID)?.config ?? ownConfig) as BridgeConfig,
+          )
         : ownConfig;
     let endpoint = DEFAULT_ENDPOINT;
     let pairingEndpoint = derivePairingEndpoint(DEFAULT_ENDPOINT);
@@ -561,12 +630,22 @@ const plugin = {
     let pendingRuntimeInstanceId: Promise<string> | undefined;
     const credentialRuntimeInstanceIds = new Map<string, string>();
     let legacyMigrationPromise: Promise<boolean> | undefined;
+    let endpointsValid = true;
+    let warnedInvalidEndpoint = false;
     const applyConfig = (stored: BridgeConfig) => {
       const next = withCurrentHosts(stored).config;
       endpoint = next.endpoint?.trim() || DEFAULT_ENDPOINT;
-      pairingEndpoint =
-        next.pairingEndpoint?.trim() || derivePairingEndpoint(endpoint);
-      discoveryEndpoint = deriveDiscoveryEndpoint(endpoint);
+      const configuredPairing = next.pairingEndpoint?.trim();
+      // Credentials go only to HTTPS (or local HTTP) without userinfo.
+      endpointsValid =
+        isAllowedEndpoint(endpoint) &&
+        (!configuredPairing || isAllowedEndpoint(configuredPairing));
+      pairingEndpoint = endpointsValid
+        ? configuredPairing || derivePairingEndpoint(endpoint)
+        : DEFAULT_ENDPOINT;
+      discoveryEndpoint = endpointsValid
+        ? deriveDiscoveryEndpoint(endpoint)
+        : DEFAULT_ENDPOINT;
       const legacyToken = next.token?.trim();
       globalToken =
         legacyToken && !isScopedToken(legacyToken) ? legacyToken : undefined;
@@ -877,12 +956,29 @@ const plugin = {
             options.force,
           );
           summary = plan.summary;
+          if (plan.state === "skipped_new_paired" && !currentConfig.legacyMigration) {
+            // kirara has its own pairing: never import the old one later, even
+            // after a local unpair (only --force does).
+            entries[PLUGIN_ID] = {
+              ...currentEntry,
+              config: {
+                ...currentConfig,
+                legacyMigration: {
+                  source: LEGACY_PLUGIN_ID,
+                  status: "skipped",
+                  migratedAt: new Date().toISOString(),
+                  agents: 0,
+                },
+              },
+            };
+            return;
+          }
           if (plan.state !== "available") return;
           merged = {
-            ...currentConfig,
-            ...plan.copied,
+            ...mergeLegacyConfig(currentConfig, plan.copied),
             legacyMigration: {
               source: LEGACY_PLUGIN_ID,
+              status: "migrated",
               migratedAt: new Date().toISOString(),
               agents: plan.summary.agents.length,
             },
@@ -908,7 +1004,7 @@ const plugin = {
     const ensureLegacyMigrated = async () => {
       if (legacyMigrationChecked) return;
       legacyMigrationChecked = true;
-      if (hasPairing(ownConfig) || ownConfig.legacyMigration) return;
+      if (ownConfig.legacyMigration) return;
       if (!pluginEntry(api.config, LEGACY_PLUGIN_ID)) return;
       try {
         const { summary, changed } = await persistLegacyMigration({ restart: false });
@@ -930,6 +1026,7 @@ const plugin = {
       if (legacyMigrationPromise) return legacyMigrationPromise;
       legacyMigrationPromise = (async () => {
         if (!legacyScopedToken) return true;
+        if (!endpointsValid) return false;
         const existingEntry = [...credentials.entries()].find(
           ([, scopedToken]) => scopedToken === legacyScopedToken,
         );
@@ -1183,6 +1280,15 @@ const plugin = {
     ) => {
       deliveryQueue = deliveryQueue
         .then(async () => {
+          if (!endpointsValid) {
+            if (!warnedInvalidEndpoint) {
+              warnedInvalidEndpoint = true;
+              api.logger.warn(
+                "Kirara skipped delivery: the configured endpoint must be HTTPS (HTTP only for localhost) without user info.",
+              );
+            }
+            return;
+          }
           const bearerToken = await credentialForAgent(nativeAgentId);
           if (!bearerToken) {
             if (
@@ -1392,6 +1498,8 @@ const plugin = {
                 ? "Run without --dry-run to carry over the old pairing."
                 : summary.migration === "skipped_new_paired"
                   ? "This plugin already has its own pairing; the old one was left unused."
+                  : summary.migration === "skipped"
+                    ? "The old pairing was set aside earlier; use --force to import it."
                   : summary.migration === "migrated"
                     ? "Already carried over earlier; nothing changed."
                     : "No usable old pairing found; pair with a new code if needed.";
@@ -1479,6 +1587,11 @@ const plugin = {
             const nativeAgentId = String(options.agent ?? "").trim();
             if (!/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(nativeAgentId)) {
               throw new Error("OpenClaw Agent ID format is invalid");
+            }
+            if (!endpointsValid) {
+              throw new Error(
+                "Kirara endpoint must be HTTPS (HTTP only for localhost) without user info",
+              );
             }
             const configuredAgents = Array.isArray(openClawConfig.agents?.list)
               ? openClawConfig.agents.list
@@ -1635,10 +1748,22 @@ const plugin = {
                   ...currentConfig.credentialRuntimeInstanceIds,
                 };
                 delete nextRuntimeInstanceIds[key];
+                // After a local unpair only --force may import the old pairing.
+                const legacyMigration =
+                  currentConfig.legacyMigration ??
+                  (pluginEntry(draft, LEGACY_PLUGIN_ID)
+                    ? {
+                        source: LEGACY_PLUGIN_ID,
+                        status: "unpaired" as const,
+                        migratedAt: new Date().toISOString(),
+                        agents: 0,
+                      }
+                    : undefined);
                 entries["kirara"] = {
                   ...currentEntry,
                   config: {
                     ...currentConfig,
+                    ...(legacyMigration ? { legacyMigration } : {}),
                     credentials: nextCredentials,
                     credentialRuntimeInstanceIds: nextRuntimeInstanceIds,
                     gatewayActivation: nextGatewayActivation,

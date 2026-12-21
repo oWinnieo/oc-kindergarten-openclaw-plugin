@@ -56,7 +56,7 @@
     },
     "legacyMigration": {
       "label": "Old plugin migration record",
-      "help": "Managed by the plugin; records that the oc-kindergarten-bridge pairing was carried over once. Contains no secrets."
+      "help": "Managed by the plugin; records that the oc-kindergarten-bridge pairing was carried over, or set aside because kirara had its own pairing or was unpaired. Contains no secrets."
     }
   },
   "configSchema": {
@@ -195,6 +195,14 @@
             "type": "string",
             "enum": [
               "oc-kindergarten-bridge"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "migrated",
+              "skipped",
+              "unpaired"
             ]
           },
           "migratedAt": {

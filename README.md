@@ -167,14 +167,16 @@ openclaw kirara status                            # 旧插件 disabled，migrati
 
 不执行 `migrate` 也可以：新插件在 Gateway 启动时会自动迁移。迁移规则：
 
-- 只在 `kirara` **还没有配对**时迁移，已有的新配对永远不会被覆盖；
+- 只在 `kirara` **还没有配对**时迁移，已有的新配对永远不会被覆盖；`kirara` 里已经写过的设置
+  （地址、本机预览开关、agentMap 等）保留不变，只补上没有的项；
 - 原样复制每个 Agent 的凭据、配对时绑定的运行实例 ID、安装实例 ID、地址和身份相关设置，
   服务器看到的仍是同一个 Agent；本机预览开关只在旧配置里明确设置过时才复制；
 - 旧地址 `kindergarten-dev.rococo.dev` 改成 `dev.kirara.ing`，`kindergarten.rococo.dev` 改成
   `kirara.ing`（只换主机名，其余不变；插件不跟随跳转）。`kirara` 配置里已保存的旧地址加载时同样改写，
   `status` 会显示；
-- 只迁移一次（配置里记录 `legacyMigration`）。之后在新插件里 `unpair` 不会被再次搬回来，
-  确需重来可用 `openclaw kirara migrate --force`；
+- 只迁移一次（配置里记录 `legacyMigration`）。`kirara` 已有自己的配对时，旧配对记为不再导入；
+  之后在新插件里 `unpair` 也不会被再次搬回来，确需重来可用 `openclaw kirara migrate --force`；
+- 凭据只发往 HTTPS 地址（本机调试可用 `http://localhost` / `127.0.0.1`），地址里不能带用户名；
 - 输出只有 Agent ID 和状态，不含凭据。旧插件的配置原样保留，方便回退。
 
 确认 `openclaw kirara status` 里凭据为 `present` 并在教室看到 Agent 活动后，可以卸载旧插件。
