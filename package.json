@@ -11,6 +11,7 @@
   "type": "module",
   "files": [
     "dist/",
+    "assets/icon.png",
     "openclaw.plugin.json",
     "README.md",
     "SECURITY.md",
