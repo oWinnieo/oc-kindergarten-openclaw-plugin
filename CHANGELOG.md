@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.6.0-beta.4 (2026-12-21)
+
+Requires Kirara server 2026-12-21b or later: tool events now carry a category instead of the tool name, which older servers reject.
+
+- Send only allowlisted fields per event in both identity modes. Session keys, session IDs, run IDs, tool names, tool call IDs, durations, the Gateway port and stop reasons are no longer sent. Tool events carry `toolCategory` (`research`, `write`, `sync`, `execute`), classified locally.
+- Replace the legacy `before_agent_start` hook (ignored by OpenClaw 2026.12.x) with `model_call_started` / `model_call_ended` and the tool hooks, none of which need conversation access. Duplicate starts of one run are merged in memory; a run ends 10 s after its last model call when nothing else is running (45 s after a failed call), or at `agent_end` when previews are on.
+- Reply previews are a local opt-in: `shareAssistantMessages` is now off by default and `agent_end` is registered only when it is on. Consent is checked before any text is read; replies that look like credentials are skipped; at most 280 code points; consent is checked again before every send and retry.
+- One trusted site: `https://kirara.ing` by default, `https://dev.kirara.ing` recognized. Other sites need `allowCustomEndpoint: true`. `pairingEndpoint` must be on the same site; URLs with user info, a query string or a fragment are refused. Each credential is pinned to the site it was paired with (`credentialOrigins`); credentials from earlier versions are pinned to the current Kirara site on the next Gateway start.
+- Importing the old `oc-kindergarten-bridge` pairing and mapping a beta.2 single credential now run only through `openclaw kirara migrate`; Gateway start logs a hint. `--dry-run` shows a redacted change summary. Previews are never imported, and existing settings and credentials always win.
+- No config write requests a restart. `pair`, `unpair` and `migrate` explain the restart; `apply --dry-run` explains it without running it.
+- Read Agents from `agents.entries` as well as `agents.list`, and take the Agent from the `agent:<id>:` session key when a host omits `agentId` on model-call hooks (OpenClaw 2026.7.x), in memory only.
+- Log only error categories and counts. Queued events and retries are dropped after `unpair`, re-pairing or Gateway stop.
+- `status` shows the site, the local preview switch and the conversation-access grant.
+
 ## 0.6.0-beta.3 (2026-12-21)
 
 - Carry the pairing of the old `oc-kindergarten-bridge` plugin (0.5.x) over to `kirara` on Gateway start, or with `openclaw kirara migrate [--dry-run] [--force] [--json]`. Credentials, paired runtime instance IDs, the installation ID and the endpoint are copied exactly, so no new pairing code is needed. An existing `kirara` pairing is never overwritten, and the copy runs only once.
