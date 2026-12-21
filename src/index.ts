@@ -63,6 +63,43 @@ const LEGACY_PLUGIN_WARNING =
   " (do NOT run its unpair first, or its credential cannot be migrated), then run: openclaw kirara apply";
 const CREDENTIAL_KEY_RE = /^openclaw:[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 const ENDPOINT_RE = /^[Hh][Tt][Tt][Pp][Ss]?:\/\//;
+// Retired hosts now redirect or are gone, and requests refuse redirects.
+const LEGACY_HOSTS: Record<string, string> = {
+  "kindergarten-dev.rococo.dev": "dev.kirara.ing",
+  "kindergarten.rococo.dev": "kirara.ing",
+};
+const LEGACY_HOST_RE =
+  /^(https?:\/\/)(kindergarten-dev\.rococo\.dev|kindergarten\.rococo\.dev)(?=[:/?#]|$)/i;
+
+type EndpointRewrite = { field: "endpoint" | "pairingEndpoint"; from: string; to: string };
+
+function rewriteLegacyHost(url: string): { url: string; from?: string; to?: string } {
+  const match = LEGACY_HOST_RE.exec(url);
+  const scheme = match?.[1];
+  const from = match?.[2]?.toLowerCase();
+  const to = from ? LEGACY_HOSTS[from] : undefined;
+  if (!match || !scheme || !from || !to) return { url };
+  return { url: scheme + to + url.slice(match[0].length), from, to };
+}
+
+// Swap only the retired hosts in stored URLs; scheme, port and path stay.
+function withCurrentHosts(config: BridgeConfig): {
+  config: BridgeConfig;
+  rewrites: EndpointRewrite[];
+} {
+  const next = { ...config };
+  const rewrites: EndpointRewrite[] = [];
+  for (const field of ["endpoint", "pairingEndpoint"] as const) {
+    const value = next[field];
+    if (typeof value !== "string") continue;
+    const rewritten = rewriteLegacyHost(value);
+    if (rewritten.from && rewritten.to) {
+      next[field] = rewritten.url;
+      rewrites.push({ field, from: rewritten.from, to: rewritten.to });
+    }
+  }
+  return { config: next, rewrites };
+}
 const GATEWAY_APPLY_COMMAND = "openclaw kirara apply";
 const GATEWAY_RESTART_COMMAND = "openclaw gateway restart";
 const SCOPED_TOKEN_RE = /^ockg_rt_[A-Za-z0-9_-]{43}$/;
@@ -282,6 +319,7 @@ function credentialStatusSnapshot(
       globalCompatibility:
         Boolean(config.token?.trim()) && !isScopedToken(config.token?.trim()),
     },
+    endpointRewrites: withCurrentHosts(config).rewrites,
     ...(legacyPlugin ? { legacyPlugin } : {}),
     secretsRedacted: true,
   };
@@ -368,7 +406,7 @@ function copyLegacyConfig(legacy: BridgeConfig): BridgeConfig {
       ([key, value]) => key in credentials && isRuntimeId(value),
     ),
   );
-  return copied;
+  return withCurrentHosts(copied).config;
 }
 
 type LegacyMigrationState =
@@ -388,6 +426,7 @@ function legacyMigrationPlan(
       : {}
   ) as BridgeConfig;
   const copied = copyLegacyConfig(legacyConfig);
+  const endpointRewrites = withCurrentHosts(legacyConfig).rewrites;
   const agents = Object.keys(copied.credentials ?? {})
     .map((key) => nativeAgentIdFromCredentialKey(key))
     .filter((agentId): agentId is string => Boolean(agentId))
@@ -409,6 +448,7 @@ function legacyMigrationPlan(
       enabled: legacyEntry !== undefined && legacyEntry.enabled !== false,
       migration: state,
       agents,
+      endpointRewrites,
       singleTokenPending: isScopedToken(copied.token?.trim()),
     },
   };
@@ -453,6 +493,9 @@ function printCredentialStatus(
   }
   if (snapshot.legacy.globalCompatibility) {
     writeCliLine("Legacy/internal global compatibility credential: present");
+  }
+  for (const rewrite of snapshot.endpointRewrites) {
+    writeCliLine(`Endpoint host (${rewrite.field}): ${rewrite.from} -> ${rewrite.to}`);
   }
   const legacyPlugin = snapshot.legacyPlugin;
   if (legacyPlugin?.present) {
@@ -518,7 +561,8 @@ const plugin = {
     let pendingRuntimeInstanceId: Promise<string> | undefined;
     const credentialRuntimeInstanceIds = new Map<string, string>();
     let legacyMigrationPromise: Promise<boolean> | undefined;
-    const applyConfig = (next: BridgeConfig) => {
+    const applyConfig = (stored: BridgeConfig) => {
+      const next = withCurrentHosts(stored).config;
       endpoint = next.endpoint?.trim() || DEFAULT_ENDPOINT;
       pairingEndpoint =
         next.pairingEndpoint?.trim() || derivePairingEndpoint(endpoint);
@@ -1374,6 +1418,11 @@ const plugin = {
               `Migration: ${dryRun && summary.migration === "available" ? "available (dry run)" : summary.migration}` +
                 (summary.agents.length ? ` (Agents: ${summary.agents.join(", ")})` : ""),
             );
+            for (const rewrite of summary.endpointRewrites) {
+              writeCliLine(
+                `Endpoint host (${rewrite.field}): ${rewrite.from} -> ${rewrite.to}`,
+              );
+            }
             writeCliLine(next);
             if (summary.enabled) writeCliLine(`Warning: ${LEGACY_PLUGIN_WARNING}`);
             writeCliLine("Secrets: redacted");

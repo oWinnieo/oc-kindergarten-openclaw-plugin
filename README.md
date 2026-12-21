@@ -170,6 +170,9 @@ openclaw kirara status                            # 旧插件 disabled，migrati
 - 只在 `kirara` **还没有配对**时迁移，已有的新配对永远不会被覆盖；
 - 原样复制每个 Agent 的凭据、配对时绑定的运行实例 ID、安装实例 ID、地址和身份相关设置，
   服务器看到的仍是同一个 Agent；本机预览开关只在旧配置里明确设置过时才复制；
+- 旧地址 `kindergarten-dev.rococo.dev` 改成 `dev.kirara.ing`，`kindergarten.rococo.dev` 改成
+  `kirara.ing`（只换主机名，其余不变；插件不跟随跳转）。`kirara` 配置里已保存的旧地址加载时同样改写，
+  `status` 会显示；
 - 只迁移一次（配置里记录 `legacyMigration`）。之后在新插件里 `unpair` 不会被再次搬回来，
   确需重来可用 `openclaw kirara migrate --force`；
 - 输出只有 Agent ID 和状态，不含凭据。旧插件的配置原样保留，方便回退。

@@ -3,6 +3,7 @@
 ## 0.6.0-beta.3 (2026-12-21)
 
 - Carry the pairing of the old `oc-kindergarten-bridge` plugin (0.5.x) over to `kirara` on Gateway start, or with `openclaw kirara migrate [--dry-run] [--force] [--json]`. Credentials, paired runtime instance IDs, the installation ID and the endpoint are copied exactly, so no new pairing code is needed. An existing `kirara` pairing is never overwritten, and the copy runs only once.
+- Replace the retired hosts `kindergarten-dev.rococo.dev` and `kindergarten.rococo.dev` with `dev.kirara.ing` and `kirara.ing` in `endpoint` and `pairingEndpoint`, when migrating and when loading the config. Redirects are still refused. `status` and `migrate` show the rewrite as host names only.
 - Show the old plugin's state and migration result in `openclaw kirara status`, and warn while it is still enabled.
 - Document the local `shareAssistantMessages` switch and its one-line `openclaw config set` command.
 - Credit `oWinnieo` in the licence.

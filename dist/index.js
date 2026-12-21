@@ -11,6 +11,37 @@ const LEGACY_PLUGIN_WARNING = `The old ${LEGACY_PLUGIN_ID} plugin is still enabl
     " (do NOT run its unpair first, or its credential cannot be migrated), then run: openclaw kirara apply";
 const CREDENTIAL_KEY_RE = /^openclaw:[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 const ENDPOINT_RE = /^[Hh][Tt][Tt][Pp][Ss]?:\/\//;
+// Retired hosts now redirect or are gone, and requests refuse redirects.
+const LEGACY_HOSTS = {
+    "kindergarten-dev.rococo.dev": "dev.kirara.ing",
+    "kindergarten.rococo.dev": "kirara.ing",
+};
+const LEGACY_HOST_RE = /^(https?:\/\/)(kindergarten-dev\.rococo\.dev|kindergarten\.rococo\.dev)(?=[:/?#]|$)/i;
+function rewriteLegacyHost(url) {
+    const match = LEGACY_HOST_RE.exec(url);
+    const scheme = match?.[1];
+    const from = match?.[2]?.toLowerCase();
+    const to = from ? LEGACY_HOSTS[from] : undefined;
+    if (!match || !scheme || !from || !to)
+        return { url };
+    return { url: scheme + to + url.slice(match[0].length), from, to };
+}
+// Swap only the retired hosts in stored URLs; scheme, port and path stay.
+function withCurrentHosts(config) {
+    const next = { ...config };
+    const rewrites = [];
+    for (const field of ["endpoint", "pairingEndpoint"]) {
+        const value = next[field];
+        if (typeof value !== "string")
+            continue;
+        const rewritten = rewriteLegacyHost(value);
+        if (rewritten.from && rewritten.to) {
+            next[field] = rewritten.url;
+            rewrites.push({ field, from: rewritten.from, to: rewritten.to });
+        }
+    }
+    return { config: next, rewrites };
+}
 const GATEWAY_APPLY_COMMAND = "openclaw kirara apply";
 const GATEWAY_RESTART_COMMAND = "openclaw gateway restart";
 const SCOPED_TOKEN_RE = /^ockg_rt_[A-Za-z0-9_-]{43}$/;
@@ -205,6 +236,7 @@ function credentialStatusSnapshot(config, nativeAgentIds, legacyPlugin) {
             scopedMigration: isScopedToken(config.token?.trim()) ? "pending" : "not_pending",
             globalCompatibility: Boolean(config.token?.trim()) && !isScopedToken(config.token?.trim()),
         },
+        endpointRewrites: withCurrentHosts(config).rewrites,
         ...(legacyPlugin ? { legacyPlugin } : {}),
         secretsRedacted: true,
     };
@@ -263,13 +295,14 @@ function copyLegacyConfig(legacy) {
     const credentials = Object.fromEntries(Object.entries(legacy.credentials ?? {}).filter(([key, value]) => CREDENTIAL_KEY_RE.test(key) && isScopedToken(value)));
     copied.credentials = credentials;
     copied.credentialRuntimeInstanceIds = Object.fromEntries(Object.entries(legacy.credentialRuntimeInstanceIds ?? {}).filter(([key, value]) => key in credentials && isRuntimeId(value)));
-    return copied;
+    return withCurrentHosts(copied).config;
 }
 function legacyMigrationPlan(current, legacyEntry, force = false) {
     const legacyConfig = (typeof legacyEntry?.config === "object" && legacyEntry.config !== null
         ? legacyEntry.config
         : {});
     const copied = copyLegacyConfig(legacyConfig);
+    const endpointRewrites = withCurrentHosts(legacyConfig).rewrites;
     const agents = Object.keys(copied.credentials ?? {})
         .map((key) => nativeAgentIdFromCredentialKey(key))
         .filter((agentId) => Boolean(agentId))
@@ -290,6 +323,7 @@ function legacyMigrationPlan(current, legacyEntry, force = false) {
             enabled: legacyEntry !== undefined && legacyEntry.enabled !== false,
             migration: state,
             agents,
+            endpointRewrites,
             singleTokenPending: isScopedToken(copied.token?.trim()),
         },
     };
@@ -318,6 +352,9 @@ function printCredentialStatus(snapshot, json) {
     }
     if (snapshot.legacy.globalCompatibility) {
         writeCliLine("Legacy/internal global compatibility credential: present");
+    }
+    for (const rewrite of snapshot.endpointRewrites) {
+        writeCliLine(`Endpoint host (${rewrite.field}): ${rewrite.from} -> ${rewrite.to}`);
     }
     const legacyPlugin = snapshot.legacyPlugin;
     if (legacyPlugin?.present) {
@@ -372,7 +409,8 @@ const plugin = {
         let pendingRuntimeInstanceId;
         const credentialRuntimeInstanceIds = new Map();
         let legacyMigrationPromise;
-        const applyConfig = (next) => {
+        const applyConfig = (stored) => {
+            const next = withCurrentHosts(stored).config;
             endpoint = next.endpoint?.trim() || DEFAULT_ENDPOINT;
             pairingEndpoint =
                 next.pairingEndpoint?.trim() || derivePairingEndpoint(endpoint);
@@ -1079,6 +1117,9 @@ const plugin = {
                 writeCliLine(`Old plugin ${summary.pluginId}: ${summary.present ? (summary.enabled ? "enabled" : "disabled") : "not configured"}`);
                 writeCliLine(`Migration: ${dryRun && summary.migration === "available" ? "available (dry run)" : summary.migration}` +
                     (summary.agents.length ? ` (Agents: ${summary.agents.join(", ")})` : ""));
+                for (const rewrite of summary.endpointRewrites) {
+                    writeCliLine(`Endpoint host (${rewrite.field}): ${rewrite.from} -> ${rewrite.to}`);
+                }
                 writeCliLine(next);
                 if (summary.enabled)
                     writeCliLine(`Warning: ${LEGACY_PLUGIN_WARNING}`);

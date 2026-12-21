@@ -235,3 +235,63 @@ test("without an old pairing nothing is written for migration", async () => {
   assert.equal(kirara(harness).legacyMigration, undefined);
   assert.equal(kirara(harness).credentials, undefined);
 });
+
+test("retired hosts are rewritten exactly; other hosts are untouched", async () => {
+  const legacy = legacyEntry();
+  legacy.config.endpoint =
+    "https://kindergarten-dev.rococo.dev/api/openclaw/events";
+  legacy.config.pairingEndpoint =
+    "https://kindergarten.rococo.dev/api/runtime/enrollments/pair";
+  const harness = createHarness({ ownConfig: {}, legacy });
+  const migrated = await capture(async () => {
+    await harness.hooks.get("gateway_start")({ port: 18789 });
+  });
+  assert.equal(kirara(harness).endpoint, "https://dev.kirara.ing/api/openclaw/events");
+  assert.equal(
+    kirara(harness).pairingEndpoint,
+    "https://kirara.ing/api/runtime/enrollments/pair",
+  );
+  assert.equal(
+    harness.draft.plugins.entries[LEGACY].config.endpoint,
+    "https://kindergarten-dev.rococo.dev/api/openclaw/events",
+  );
+  assert.equal(
+    migrated.requests.every(({ url }) =>
+      url === "https://dev.kirara.ing/api/openclaw/events"),
+    true,
+  );
+
+  const stored = {
+    endpoint: "https://kindergarten.rococo.dev/api/openclaw/events",
+    pairingEndpoint: "https://pair.example/api/runtime/enrollments/pair",
+    credentials: { "openclaw:main": tokenNew },
+    credentialRuntimeInstanceIds: { "openclaw:main": "rt-new" },
+    runtimeInstanceId: "rt-new",
+  };
+  const existing = createHarness({ ownConfig: stored, agents: ["main"] });
+  const run = await capture(async () => {
+    await existing.hooks.get("gateway_start")({ port: 18789 });
+    await existing.actions.get("status")({ json: true });
+  });
+  assert.deepEqual(
+    [...new Set(run.requests.map(({ url }) => url))],
+    ["https://kirara.ing/api/openclaw/events"],
+  );
+  assert.deepEqual(JSON.parse(run.output).endpointRewrites, [
+    { field: "endpoint", from: "kindergarten.rococo.dev", to: "kirara.ing" },
+  ]);
+
+  const untouched = createHarness({
+    ownConfig: {
+      ...stored,
+      endpoint: "https://kindergarten.rococo.dev.example/api/openclaw/events",
+    },
+    agents: ["main"],
+  });
+  const other = await capture(() =>
+    untouched.hooks.get("gateway_start")({ port: 18789 }));
+  assert.deepEqual(
+    [...new Set(other.requests.map(({ url }) => url))],
+    ["https://kindergarten.rococo.dev.example/api/openclaw/events"],
+  );
+});
