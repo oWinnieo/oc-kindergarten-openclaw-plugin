@@ -19,7 +19,7 @@ function commandHarness() {
   const actions = new Map();
   const rootCommand = {
     command(name) {
-      assert.equal(["status", "apply", "pair", "unpair"].includes(name), true);
+      assert.equal(["status", "migrate", "apply", "pair", "unpair"].includes(name), true);
       return {
         argument() {
           return this;
