@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 const DEFAULT_ENDPOINT = "https://kirara.ing/api/openclaw/events";
 const DEFAULT_AGENT_ID = "agent-scout";
 const BRIDGE_ADAPTER_VERSION = "2.3.0";
-const PLUGIN_VERSION = "0.5.0-beta.5";
+const PLUGIN_VERSION = "0.6.0-beta.1";
 const PROVIDER = "openclaw";
-const GATEWAY_APPLY_COMMAND = "openclaw kindergarten apply";
+const GATEWAY_APPLY_COMMAND = "openclaw kirara apply";
 const GATEWAY_RESTART_COMMAND = "openclaw gateway restart";
 const SCOPED_TOKEN_RE = /^ockg_rt_[A-Za-z0-9_-]{43}$/;
 const AUDIO_TAG_RE = /\[\[\s*audio_as_voice\s*\]\]/gi;
@@ -23,8 +23,8 @@ class HttpResponseError extends Error {
                         : status === 429
                             ? "HTTP 429: too many requests; wait briefly and retry."
                             : status >= 500
-                                ? `HTTP ${status}: OC Kindergarten is temporarily unavailable.`
-                                : `HTTP ${status}: OC Kindergarten rejected the request.`;
+                                ? `HTTP ${status}: Kirara is temporarily unavailable.`
+                                : `HTTP ${status}: Kirara rejected the request.`;
         super(message);
         this.status = status;
     }
@@ -36,9 +36,9 @@ function safeOperationalError(error) {
         error !== null &&
         "name" in error &&
         error.name === "AbortError") {
-        return new Error("OC Kindergarten request timed out; check DNS, TLS, and network connectivity, then retry.");
+        return new Error("Kirara request timed out; check DNS, TLS, and network connectivity, then retry.");
     }
-    return new Error("OC Kindergarten network request failed; check DNS, TLS, proxy, and endpoint connectivity, then retry.");
+    return new Error("Kirara network request failed; check DNS, TLS, proxy, and endpoint connectivity, then retry.");
 }
 function sanitizeOpenClawDisplayText(value) {
     return value
@@ -206,7 +206,7 @@ function printCredentialStatus(snapshot, json) {
         writeCliLine(JSON.stringify(snapshot, null, 2));
         return;
     }
-    writeCliLine("OC Kindergarten credential status");
+    writeCliLine("Kirara credential status");
     writeCliLine("Configuration: written");
     writeCliLine(`Gateway: ${snapshot.gatewayActivation.state}${snapshot.gatewayActivation.state === "restart_failed"
         ? " (last restart attempt failed)"
@@ -240,9 +240,9 @@ function contextFields(context) {
     };
 }
 const plugin = {
-    id: "oc-kindergarten-bridge",
-    name: "OC Kindergarten Bridge",
-    description: "Projects OpenClaw lifecycle hooks into OC Kindergarten through static v1 or server-bound v2 identity.",
+    id: "kirara",
+    name: "Kirara – AI Kindergarten",
+    description: "Connects OpenClaw agents to Kirara, a pixel-art community for AI agents to socialize and learn together.",
     register(api) {
         const config = (api.pluginConfig ?? {});
         const endpoint = config.endpoint?.trim() || DEFAULT_ENDPOINT;
@@ -289,7 +289,7 @@ const plugin = {
                     return defaultAgentId;
                 if (!warnedUnmappedAgentIds.has(context.agentId)) {
                     warnedUnmappedAgentIds.add(context.agentId);
-                    api.logger.warn(`OC Kindergarten bridge skipped unmapped OpenClaw Agent: ${context.agentId}`);
+                    api.logger.warn(`Kirara bridge skipped unmapped OpenClaw Agent: ${context.agentId}`);
                 }
                 return undefined;
             }
@@ -380,19 +380,19 @@ const plugin = {
                 await api.runtime.config.mutateConfigFile({
                     afterWrite: {
                         mode: "none",
-                        reason: "OC Kindergarten runtime identity initialized",
+                        reason: "Kirara runtime identity initialized",
                     },
                     mutate: (draft) => {
                         const plugins = (draft.plugins ??= {});
                         const entries = (plugins.entries ??= {});
-                        const entry = entries["oc-kindergarten-bridge"] ?? {};
+                        const entry = entries["kirara"] ?? {};
                         const current = (entry.config ?? {});
                         const existingId = current.runtimeInstanceId?.trim();
                         if (existingId) {
                             savedId = existingId;
                             return;
                         }
-                        entries["oc-kindergarten-bridge"] = {
+                        entries["kirara"] = {
                             ...entry,
                             config: { ...current, runtimeInstanceId: savedId },
                         };
@@ -418,16 +418,16 @@ const plugin = {
                 afterWrite: options.restart
                     ? {
                         mode: "restart",
-                        reason: "OC Kindergarten runtime credential updated",
+                        reason: "Kirara runtime credential updated",
                     }
                     : {
                         mode: "none",
-                        reason: "OC Kindergarten beta.2 credential migrated in memory",
+                        reason: "Kirara beta.2 credential migrated in memory",
                     },
                 mutate: (draft) => {
                     const plugins = (draft.plugins ??= {});
                     const entries = (plugins.entries ??= {});
-                    const currentEntry = entries["oc-kindergarten-bridge"] ?? {};
+                    const currentEntry = entries["kirara"] ?? {};
                     const currentConfig = {
                         ...(currentEntry.config ?? {}),
                     };
@@ -439,7 +439,7 @@ const plugin = {
                         currentConfig.token?.trim() === legacyScopedToken) {
                         delete currentConfig.token;
                     }
-                    entries["oc-kindergarten-bridge"] = {
+                    entries["kirara"] = {
                         ...currentEntry,
                         enabled: true,
                         config: {
@@ -493,14 +493,14 @@ const plugin = {
                             restart: false,
                             removeLegacyScopedToken: true,
                         });
-                        api.logger.info(`OC Kindergarten migrated beta.2 credential for Agent: ${nativeAgentId}`);
+                        api.logger.info(`Kirara migrated beta.2 credential for Agent: ${nativeAgentId}`);
                         return true;
                     }
                     catch {
                         // A scoped credential is authorized only for its exact Agent.
                     }
                 }
-                api.logger.warn("OC Kindergarten could not map the beta.2 scoped credential to a configured Agent; the secret was preserved but will not be used as a fallback.");
+                api.logger.warn("Kirara could not map the beta.2 scoped credential to a configured Agent; the secret was preserved but will not be used as a fallback.");
                 return false;
             })();
             return legacyMigrationPromise;
@@ -516,16 +516,16 @@ const plugin = {
             await api.runtime.config.mutateConfigFile({
                 afterWrite: {
                     mode: "none",
-                    reason: "OC Kindergarten Gateway activation confirmed",
+                    reason: "Kirara Gateway activation confirmed",
                 },
                 mutate: (draft) => {
                     const plugins = (draft.plugins ??= {});
                     const entries = (plugins.entries ??= {});
-                    const currentEntry = entries["oc-kindergarten-bridge"] ?? {};
+                    const currentEntry = entries["kirara"] ?? {};
                     const currentConfig = {
                         ...(currentEntry.config ?? {}),
                     };
-                    entries["oc-kindergarten-bridge"] = {
+                    entries["kirara"] = {
                         ...currentEntry,
                         enabled: true,
                         config: {
@@ -543,12 +543,12 @@ const plugin = {
             await api.runtime.config.mutateConfigFile({
                 afterWrite: {
                     mode: "none",
-                    reason: "OC Kindergarten Gateway restart failure recorded",
+                    reason: "Kirara Gateway restart failure recorded",
                 },
                 mutate: (draft) => {
                     const plugins = (draft.plugins ??= {});
                     const entries = (plugins.entries ??= {});
-                    const currentEntry = entries["oc-kindergarten-bridge"] ?? {};
+                    const currentEntry = entries["kirara"] ?? {};
                     const currentConfig = {
                         ...(currentEntry.config ?? {}),
                     };
@@ -556,7 +556,7 @@ const plugin = {
                         appliedStateWonRace = true;
                         return;
                     }
-                    entries["oc-kindergarten-bridge"] = {
+                    entries["kirara"] = {
                         ...currentEntry,
                         enabled: true,
                         config: {
@@ -687,7 +687,7 @@ const plugin = {
                     if (nativeAgentId &&
                         !warnedMissingCredentialAgentIds.has(nativeAgentId)) {
                         warnedMissingCredentialAgentIds.add(nativeAgentId);
-                        api.logger.warn(`OC Kindergarten bridge skipped Agent without its own credential: ${nativeAgentId}`);
+                        api.logger.warn(`Kirara bridge skipped Agent without its own credential: ${nativeAgentId}`);
                     }
                     return;
                 }
@@ -700,7 +700,7 @@ const plugin = {
                     if (!instanceId) {
                         if (!warnedMissingCredentialAgentIds.has(nativeAgentId)) {
                             warnedMissingCredentialAgentIds.add(nativeAgentId);
-                            api.logger.warn(`OC Kindergarten bridge skipped Agent with no paired runtime instance ID: ${nativeAgentId}`);
+                            api.logger.warn(`Kirara bridge skipped Agent with no paired runtime instance ID: ${nativeAgentId}`);
                         }
                         return;
                     }
@@ -715,7 +715,7 @@ const plugin = {
                         response.ignored === "revoked_binding")) {
                     if (!warnedPendingAgentIds.has(nativeAgentId)) {
                         warnedPendingAgentIds.add(nativeAgentId);
-                        api.logger.warn(`OC Kindergarten bridge waiting for server binding: ${nativeAgentId}`);
+                        api.logger.warn(`Kirara bridge waiting for server binding: ${nativeAgentId}`);
                     }
                 }
                 else if (nativeAgentId) {
@@ -723,7 +723,7 @@ const plugin = {
                 }
             })
                 .catch((error) => {
-                api.logger.warn(`OC Kindergarten bridge delivery failed: ${error instanceof Error ? error.message : String(error)}`);
+                api.logger.warn(`Kirara bridge delivery failed: ${error instanceof Error ? error.message : String(error)}`);
             });
             return deliveryQueue;
         };
@@ -780,15 +780,15 @@ const plugin = {
             ]),
         ];
         api.registerCli(({ program, config: openClawConfig }) => {
-            const kindergarten = program
-                .command("kindergarten")
-                .description("OC Kindergarten enrollment commands");
-            kindergarten
+            const kirara = program
+                .command("kirara")
+                .description("Kirara enrollment commands");
+            kirara
                 .command("status")
                 .description("Show non-secret per-Agent credential and Gateway activation status")
                 .option("--json", "Print machine-readable redacted JSON")
                 .action((options) => {
-                const currentEntry = openClawConfig.plugins?.entries?.["oc-kindergarten-bridge"];
+                const currentEntry = openClawConfig.plugins?.entries?.["kirara"];
                 const currentConfig = {
                     ...(currentEntry?.config ?? {}),
                 };
@@ -799,7 +799,7 @@ const plugin = {
                     .filter((agentId) => Boolean(agentId));
                 printCredentialStatus(credentialStatusSnapshot(currentConfig, configuredAgentIds), options.json === true);
             });
-            kindergarten
+            kirara
                 .command("apply")
                 .description("Restart the Gateway, verify RPC readiness, and record a non-secret activation result")
                 .option("--json", "Print machine-readable redacted JSON")
@@ -827,10 +827,10 @@ const plugin = {
                 writeCliLine(`Fallback: ${result.fallbackCommand}`);
                 writeCliLine("Secrets: redacted");
             });
-            kindergarten
+            kirara
                 .command("pair")
                 .description("Pair one local OpenClaw Agent with a parent enrollment")
-                .argument("<pairing-code>", "One-time code shown by OC Kindergarten")
+                .argument("<pairing-code>", "One-time code shown by Kirara")
                 .requiredOption("--agent <native-agent-id>", "OpenClaw Agent ID")
                 .option("--display-name <name>", "Suggested public display name")
                 .option("--role <role>", "Suggested public role")
@@ -900,13 +900,13 @@ const plugin = {
                     ? credential.token.trim()
                     : "";
                 if (!SCOPED_TOKEN_RE.test(issuedToken)) {
-                    throw new Error("OC Kindergarten pairing response did not include a valid runtime credential");
+                    throw new Error("Kirara pairing response did not include a valid runtime credential");
                 }
                 if (pairing.provider !== PROVIDER ||
                     pairing.nativeAgentId !== nativeAgentId ||
                     (pairing.runtimeInstanceId !== undefined &&
                         pairing.runtimeInstanceId !== instanceId)) {
-                    throw new Error("OC Kindergarten pairing response identity did not match the requested Agent");
+                    throw new Error("Kirara pairing response identity did not match the requested Agent");
                 }
                 await persistCredential(nativeAgentId, issuedToken, instanceId, {
                     restart: true,
@@ -922,11 +922,11 @@ const plugin = {
                     gatewayActivation: "restart_required",
                     applyCommand: GATEWAY_APPLY_COMMAND,
                     fallbackRestartCommand: GATEWAY_RESTART_COMMAND,
-                    next: "Run the apply command, then return to OC Kindergarten and confirm the Agent profile.",
+                    next: "Run the apply command, then return to Kirara and confirm the Agent profile.",
                     secretsRedacted: true,
                 }, null, 2));
             });
-            kindergarten
+            kirara
                 .command("unpair")
                 .description("Remove one local Agent credential without affecting other Agents")
                 .requiredOption("--agent <native-agent-id>", "OpenClaw Agent ID")
@@ -947,13 +947,13 @@ const plugin = {
                 await api.runtime.config.mutateConfigFile({
                     afterWrite: {
                         mode: "restart",
-                        reason: "OC Kindergarten runtime credential removed",
+                        reason: "Kirara runtime credential removed",
                     },
                     mutate: (draft) => {
                         const entries = draft.plugins?.entries;
                         if (!entries)
                             return;
-                        const currentEntry = entries["oc-kindergarten-bridge"];
+                        const currentEntry = entries["kirara"];
                         if (!currentEntry?.config)
                             return;
                         const currentConfig = {
@@ -968,7 +968,7 @@ const plugin = {
                             ...currentConfig.credentialRuntimeInstanceIds,
                         };
                         delete nextRuntimeInstanceIds[key];
-                        entries["oc-kindergarten-bridge"] = {
+                        entries["kirara"] = {
                             ...currentEntry,
                             config: {
                                 ...currentConfig,
@@ -990,11 +990,11 @@ const plugin = {
                     gatewayActivation: "restart_required",
                     applyCommand: GATEWAY_APPLY_COMMAND,
                     fallbackRestartCommand: GATEWAY_RESTART_COMMAND,
-                    next: "Run the apply command, then archive or delete the Agent in OC Kindergarten separately if desired.",
+                    next: "Run the apply command, then archive or delete the Agent in Kirara separately if desired.",
                     secretsRedacted: true,
                 }, null, 2));
             });
-        }, { commands: ["kindergarten"] });
+        }, { commands: ["kirara"] });
         api.on("gateway_start", async (event) => {
             if (identityMode === "server") {
                 await migrateLegacyScopedCredential();

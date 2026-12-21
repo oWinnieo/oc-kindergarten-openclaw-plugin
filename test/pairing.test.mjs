@@ -1,7 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { readFileSync } from "node:fs";
 import plugin from "../dist/index.js";
+
+test("Kirara package and built plugin match the manifest", () => {
+  const read = (path) => JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8"));
+  const pkg = read("../package.json");
+  const manifest = read("../openclaw.plugin.json");
+  assert.equal(pkg.name, "@kirara/openclaw");
+  assert.equal(manifest.id, "kirara");
+  assert.equal(plugin.id, manifest.id);
+  assert.equal(plugin.name, manifest.name);
+  assert.equal(plugin.description, manifest.description);
+});
 
 function commandHarness() {
   const actions = new Map();
@@ -34,7 +46,7 @@ function commandHarness() {
   return {
     program: {
       command(name) {
-        assert.equal(name, "kindergarten");
+        assert.equal(name, "kirara");
         return rootCommand;
       },
     },
@@ -48,7 +60,7 @@ test("pair exchanges the one-time code and persists the scoped credential", asyn
   const draft = {
     plugins: {
       entries: {
-        "oc-kindergarten-bridge": {
+        "kirara": {
           enabled: true,
           config: {},
         },
@@ -147,25 +159,25 @@ test("pair exchanges the one-time code and persists the scoped credential", asyn
   );
   assert.equal(requested.init.headers.authorization, undefined);
   assert.equal(
-    draft.plugins.entries["oc-kindergarten-bridge"].config.credentials[
+    draft.plugins.entries["kirara"].config.credentials[
       "openclaw:main"
     ],
     issuedToken,
   );
   assert.equal(
-    draft.plugins.entries["oc-kindergarten-bridge"].config.token,
+    draft.plugins.entries["kirara"].config.token,
     undefined,
   );
   assert.equal(
-    draft.plugins.entries["oc-kindergarten-bridge"].config.identityMode,
+    draft.plugins.entries["kirara"].config.identityMode,
     "server",
   );
   assert.deepEqual(requestedRestart, {
     mode: "restart",
-    reason: "OC Kindergarten runtime credential updated",
+    reason: "Kirara runtime credential updated",
   });
   assert.equal(
-    draft.plugins.entries["oc-kindergarten-bridge"].config.gatewayActivation
+    draft.plugins.entries["kirara"].config.gatewayActivation
       .state,
     "restart_required",
   );
@@ -173,7 +185,7 @@ test("pair exchanges the one-time code and persists the scoped credential", asyn
   assert.equal(output.join("\n").includes('"credentialStored": true'), true);
   assert.equal(
     output.join("\n").includes(
-      '"applyCommand": "openclaw kindergarten apply"',
+      '"applyCommand": "openclaw kirara apply"',
     ),
     true,
   );
