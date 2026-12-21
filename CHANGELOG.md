@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Bundle the Kirara rabbit logo as the ClawHub catalog icon.
 - License the OpenClaw plugin code and accompanying documentation under MIT.
 
 ## 0.6.0-beta.1 (2026-12-21)
