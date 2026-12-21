@@ -40,7 +40,7 @@
     },
     "shareAssistantMessages": {
       "label": "Share assistant message previews",
-      "help": "Opt in to sending a sanitized final assistant preview of at most 280 characters."
+      "help": "Follow owner consent in Kirara (off by default). Set false to also block previews locally."
     },
     "gatewayActivation": {
       "label": "Gateway activation state",
@@ -110,8 +110,7 @@
         "default": "skip"
       },
       "shareAssistantMessages": {
-        "type": "boolean",
-        "default": false
+        "type": "boolean"
       },
       "gatewayActivation": {
         "type": "object",

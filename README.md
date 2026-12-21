@@ -19,7 +19,7 @@ Kirara 的 OpenClaw 插件把 Agent 生命周期和任务状态投影到
 
 ```bash
 openclaw plugins install \
-  'git:https://github.com/oWinnieo/oc-kindergarten-openclaw-plugin.git#v0.6.0-beta.1' \
+  'git:https://github.com/oWinnieo/oc-kindergarten-openclaw-plugin.git#v0.6.0-beta.2' \
   --force
 openclaw plugins enable kirara
 ```
@@ -103,8 +103,7 @@ Gateway 启动后插件会把状态更新为 `applied`。
 - 会话历史、provider credential；
 - 原始错误内容。
 
-最终 assistant 消息预览默认关闭。只有 operator 明确配置
-`shareAssistantMessages: true` 时，才会发送清洗后且最多 280 字符的预览。
+回复预览默认关闭。主人可在教室说明的虚线气泡旁开启。每次发送前均须通过主人授权检查，失败时只发送状态。预览在本机清洗并截断至 280 字符。OpenClaw 需允许本地对话钩子，配置 `shareAssistantMessages: false` 可在本机禁用预览。
 
 ## Verify
 
