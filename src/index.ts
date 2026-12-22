@@ -775,14 +775,29 @@ const LEGACY_SETTING_KEYS = [
   "unmappedAgentPolicy",
 ] as const;
 
+// Values the host fills in from the manifest schema when the kirara entry does
+// not set them. A setting that only holds its default counts as unset, so a
+// migration still carries over, say, an old dev.kirara.ing endpoint.
+const SCHEMA_DEFAULT_SETTINGS: Partial<Record<(typeof LEGACY_SETTING_KEYS)[number], unknown>> = {
+  endpoint: DEFAULT_ENDPOINT,
+  identityMode: "server",
+  defaultAgentId: "agent-scout",
+  unmappedAgentPolicy: "skip",
+};
+
+function ownSetting(config: BridgeConfig, key: (typeof LEGACY_SETTING_KEYS)[number]): unknown {
+  const value = config[key];
+  return value === SCHEMA_DEFAULT_SETTINGS[key] ? undefined : value;
+}
+
 // Take pairing data from the old plugin, but settings only where the kirara
-// config (as written, without schema defaults) has none of its own. Existing
-// kirara values always win a conflict.
+// config has none of its own (schema defaults do not count). Existing kirara
+// values always win a conflict.
 function mergeLegacyConfig(current: BridgeConfig, copied: BridgeConfig): BridgeConfig {
   const merged: BridgeConfig = { ...current };
   const target = merged as Record<string, unknown>;
   for (const key of LEGACY_SETTING_KEYS) {
-    if (current[key] === undefined && copied[key] !== undefined) {
+    if (ownSetting(current, key) === undefined && copied[key] !== undefined) {
       target[key] = copied[key];
     }
   }
@@ -833,11 +848,11 @@ function legacyMigrationPlan(
         : "available";
   // Redacted change summary: key names only, never values.
   const settingsAdded = LEGACY_SETTING_KEYS.filter(
-    (key) => current[key] === undefined && copied[key] !== undefined,
+    (key) => ownSetting(current, key) === undefined && copied[key] !== undefined,
   );
   const settingsKept = LEGACY_SETTING_KEYS.filter(
     (key) =>
-      current[key] !== undefined &&
+      ownSetting(current, key) !== undefined &&
       copied[key] !== undefined &&
       current[key] !== copied[key],
   );
@@ -2102,7 +2117,7 @@ const plugin = {
             );
             if (summary.changes) {
               writeCliLine(
-                `Would add: ${summary.changes.credentialsAdded} credential(s)` +
+                `${dryRun ? "Would add" : "Added"}: ${summary.changes.credentialsAdded} credential(s)` +
                   (summary.changes.settingsAdded.length
                     ? `; settings: ${summary.changes.settingsAdded.join(", ")}`
                     : ""),

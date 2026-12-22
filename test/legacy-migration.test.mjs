@@ -496,3 +496,25 @@ test("credentials are sent only to the trusted site over HTTPS without user info
     true,
   );
 });
+
+test("schema defaults filled in by the host do not block the old endpoint", async () => {
+  const legacy = legacyEntry(false);
+  legacy.config.endpoint = "https://dev.kirara.ing/api/openclaw/events";
+  const harness = createHarness({
+    ownConfig: {
+      endpoint: "https://kirara.ing/api/openclaw/events",
+      identityMode: "server",
+      defaultAgentId: "agent-scout",
+      unmappedAgentPolicy: "skip",
+      shareAssistantMessages: false,
+    },
+    legacy,
+  });
+  const dry = await capture(() => harness.actions.get("migrate")({ dryRun: true, json: true }));
+  const planned = JSON.parse(dry.output);
+  assert.ok(planned.legacyPlugin.changes.settingsAdded.includes("endpoint"));
+  assert.equal(planned.legacyPlugin.changes.settingsKept.includes("endpoint"), false);
+  const run = await capture(() => harness.actions.get("migrate")({}));
+  assert.match(run.output, /Added: 2 credential\(s\)/);
+  assert.equal(kirara(harness).endpoint, "https://dev.kirara.ing/api/openclaw/events");
+});
