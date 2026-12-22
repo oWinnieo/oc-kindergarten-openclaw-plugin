@@ -1790,8 +1790,7 @@ const plugin = {
       preview?: Promise<string | undefined>,
       presenceAttempt = 0,
     ): Promise<void> => {
-      deliveryQueue = deliveryQueue
-        .then(async () => {
+      const deliver = async () => {
           if (!accepting) return;
           if (!endpoints) {
             warnOnce(
@@ -1828,8 +1827,8 @@ const plugin = {
           } else if (nativeAgentId) {
             warnedPendingAgentIds.delete(nativeAgentId);
           }
-        })
-        .catch((error: unknown) => {
+      };
+      const onFailure = (error: unknown) => {
           if (error instanceof DeliveryCancelled) return;
           if (payload.hook === "gateway_start") {
             schedulePresenceRetry(payload, nativeAgentId, presenceAttempt);
@@ -1838,7 +1837,11 @@ const plugin = {
           api.logger.warn(
             `Kirara bridge delivery failed: ${errorCategory(error)} (failed deliveries since start: ${deliveryFailures})`,
           );
-        });
+      };
+      // Leave events go out at once, side by side, so every Agent gets one
+      // within the stop budget; the server orders events by observedAt.
+      if (payload.hook === "gateway_stop") return deliver().catch(onFailure);
+      deliveryQueue = deliveryQueue.then(deliver).catch(onFailure);
       return deliveryQueue;
     };
 
@@ -2603,12 +2606,12 @@ const plugin = {
         identityMode === "server"
           ? configuredNativeAgents()
           : configuredClassroomAgents();
-      // Leave events are queued together and the wait is bounded, so a slow
+      // Leave events are sent together and the wait is bounded, so a slow
       // or unreachable site cannot hold up the host shutdown.
       const leaving = identities.map((identity) => emit("gateway_stop", {}, {}, identity));
       let budget: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
-        Promise.all(leaving).then(() => deliveryQueue),
+        Promise.all([...leaving, deliveryQueue]),
         new Promise<void>((resolve) => {
           budget = setTimeout(resolve, STOP_DELIVERY_BUDGET_MS);
           budget.unref?.();

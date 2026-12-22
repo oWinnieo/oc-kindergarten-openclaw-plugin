@@ -431,7 +431,7 @@ test("duplicate run starts merge per Agent and run; distinct runs never merge", 
 test("retries reuse the same bridgeEventId", async () => {
   let attempts = 0;
   const site = await startDouble((entry) => {
-    if (entry.path !== "/api/openclaw/events") return undefined;
+    if (entry.path !== "/api/openclaw/events" || entry.json?.hook !== "before_tool_call") return undefined;
     attempts += 1;
     return attempts === 1 ? { status: 503, body: "SERVER-BODY-MARKER" } : undefined;
   });
@@ -951,6 +951,37 @@ test("Gateway stop stays bounded when the site hangs and cancels later resends",
     await advance(150_000, 5_000);
     assert.equal(double.calls.filter(({ hook }) => hook === "gateway_start").length, 3);
     assert.equal(double.calls.length, before);
+  } finally {
+    globalThis.fetch = originalFetch;
+    mock.timers.reset();
+  }
+});
+
+test("every Agent leaves within the stop budget on a slow site", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const originalFetch = globalThis.fetch;
+  const delivered = [];
+  const double = delayedFetch((body) => {
+    if (body.hook === "gateway_stop") setTimeout(() => delivered.push(body.nativeAgentId), 2_500);
+    return { delayMs: 2_500 };
+  });
+  globalThis.fetch = double.fetch;
+  try {
+    const ids = ["a1", "a2", "a3"];
+    const harness = createHarness(
+      {
+        credentials: Object.fromEntries(ids.map((id) => [`openclaw:${id}`, tokenA])),
+        credentialRuntimeInstanceIds: Object.fromEntries(ids.map((id) => [`openclaw:${id}`, "rt"])),
+      },
+      { agents: { list: ids.map((id) => ({ id })) } },
+    );
+    let stopped = false;
+    void harness.hooks.get("gateway_stop")({}).then(() => {
+      stopped = true;
+    });
+    await advance(3_000);
+    assert.equal(stopped, true);
+    assert.deepEqual(delivered.sort(), ids);
   } finally {
     globalThis.fetch = originalFetch;
     mock.timers.reset();

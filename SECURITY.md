@@ -90,7 +90,8 @@ Agent and to merge duplicate run starts. That state is bounded (512 sessions,
 
 Requests time out after 10 s (consent: 8 s; 3 s while the Gateway stops) and are
 retried at most twice, after 1 s and 3 s. An undelivered Gateway start is sent
-again after 30 s and 2 min with the same event ID; Gateway stop waits at most 8 s.
+again after 30 s and 2 min with the same event ID. On Gateway stop the leave events
+are sent side by side and the plugin waits at most 8 s.
 Logs contain an error category and a failure count, never request or response
 bodies, raw errors or local configuration. After a local `unpair`, a re-pair or
 Gateway stop, queued events and pending retries for the old credential are not
