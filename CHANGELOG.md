@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0-beta.5 (2026-12-22)
+
+Works with the same Kirara server as beta.4; the event format is unchanged.
+
+- Slow networks: each delivery attempt now waits up to 10 s (was 2.5 s) and retries after 1 s and 3 s, so hosts that reach Kirara over slow cross-border links no longer drop events. The reply-preview consent check waits up to 8 s (was 2 s); on timeout previews stay off.
+- A Gateway start that still could not be delivered is sent again after 30 s and 2 min with the same event ID. The server ignores duplicates and starts that are older than events it already has.
+- Gateway stop stays bounded: leave events and anything still queued use 3 s attempts, and the plugin waits at most 8 s before letting the host shut down. Pending resends are cancelled.
+
 ## 0.6.0-beta.4 (2026-12-21)
 
 Requires Kirara server 2026-12-21b or later: tool events now carry a category instead of the tool name, which older servers reject.

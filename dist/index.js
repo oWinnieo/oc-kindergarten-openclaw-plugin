@@ -32,7 +32,7 @@ const DISCOVER_PATH = "/api/runtime/agents/discover";
 const CONSENT_PATH = "/api/runtime/reply-consent";
 const DEFAULT_AGENT_ID = "agent-scout";
 const BRIDGE_ADAPTER_VERSION = "2.4.0";
-const PLUGIN_VERSION = "0.6.0-beta.4";
+const PLUGIN_VERSION = "0.6.0-beta.5";
 const PROVIDER = "openclaw";
 const PLUGIN_ID = "kirara";
 const LEGACY_PLUGIN_ID = "oc-kindergarten-bridge";
@@ -54,6 +54,18 @@ const RUN_SETTLE_MS = 10_000;
 // 30 seconds or more, so a failed run waits longer before it counts as ended.
 const RUN_SETTLE_AFTER_ERROR_MS = 45_000;
 const PREVIEW_MAX_CODE_POINTS = 280;
+// Many hosts reach Kirara over slow cross-border links where one request can
+// take several seconds, so each attempt gets 10 s and retries back off.
+const DELIVERY_TIMEOUT_MS = 10_000;
+const DELIVERY_RETRY_DELAYS_MS = [0, 1_000, 3_000];
+const CONSENT_TIMEOUT_MS = 8_000;
+// The host waits for gateway_stop, so leaving stays short and bounded.
+const STOP_DELIVERY_TIMEOUT_MS = 3_000;
+const STOP_DELIVERY_RETRY_DELAYS_MS = [0, 500];
+const STOP_DELIVERY_BUDGET_MS = 8_000;
+// A Gateway start that still could not be delivered is sent again later. The
+// server drops duplicates by event ID and ignores it once newer events arrived.
+const PRESENCE_RETRY_DELAYS_MS = [30_000, 120_000];
 // Retired hosts now redirect or are gone, and requests refuse redirects.
 const LEGACY_HOSTS = {
     "kindergarten-dev.rococo.dev": "dev.kirara.ing",
@@ -751,7 +763,15 @@ const plugin = {
         let legacyMigrationPromise;
         // False after gateway_stop: nothing queued earlier is sent afterwards.
         let accepting = true;
+        // True while gateway_stop runs: queued events use the short stop limits.
+        let stopping = false;
         let deliveryFailures = 0;
+        const presenceRetryTimers = new Map();
+        const clearPresenceRetries = () => {
+            for (const timer of presenceRetryTimers.values())
+                clearTimeout(timer);
+            presenceRetryTimers.clear();
+        };
         const applyConfig = (stored) => {
             const next = withCurrentHosts(stored).config;
             const resolved = resolveEndpoints(next);
@@ -872,7 +892,7 @@ const plugin = {
                     }),
                     redirect: "error",
                     cache: "no-store",
-                    signal: AbortSignal.timeout(2000),
+                    signal: AbortSignal.timeout(CONSENT_TIMEOUT_MS),
                 });
                 if (!response.ok || response.redirected)
                     return false;
@@ -895,7 +915,10 @@ const plugin = {
         };
         const postTo = async (target, payload, bearerToken, stillAuthorized) => {
             let lastError;
-            for (const delayMs of [0, 250, 750]) {
+            // While the Gateway stops, everything still queued uses the short limits.
+            const leaving = stopping || payload.hook === "gateway_stop";
+            const attemptTimeoutMs = leaving ? STOP_DELIVERY_TIMEOUT_MS : DELIVERY_TIMEOUT_MS;
+            for (const delayMs of leaving ? STOP_DELIVERY_RETRY_DELAYS_MS : DELIVERY_RETRY_DELAYS_MS) {
                 if (delayMs)
                     await new Promise((resolve) => setTimeout(resolve, delayMs));
                 if (stillAuthorized && !stillAuthorized())
@@ -909,7 +932,7 @@ const plugin = {
                     }
                 }
                 const controller = new AbortController();
-                const timeout = setTimeout(() => controller.abort(), 2500);
+                const timeout = setTimeout(() => controller.abort(), attemptTimeoutMs);
                 try {
                     const response = await fetch(target, {
                         redirect: "error",
@@ -1419,7 +1442,20 @@ const plugin = {
             }
             return { token, instanceId };
         };
-        const enqueue = (payload, nativeAgentId, preview) => {
+        const schedulePresenceRetry = (payload, nativeAgentId, attempt) => {
+            const delayMs = PRESENCE_RETRY_DELAYS_MS[attempt];
+            if (delayMs === undefined || !accepting || stopping)
+                return;
+            const key = String(nativeAgentId ?? payload.classroomAgentId ?? "");
+            clearTimeout(presenceRetryTimers.get(key));
+            const timer = setTimeout(() => {
+                presenceRetryTimers.delete(key);
+                void enqueue(payload, nativeAgentId, undefined, attempt + 1);
+            }, delayMs);
+            timer.unref?.();
+            presenceRetryTimers.set(key, timer);
+        };
+        const enqueue = (payload, nativeAgentId, preview, presenceAttempt = 0) => {
             deliveryQueue = deliveryQueue
                 .then(async () => {
                 if (!accepting)
@@ -1456,6 +1492,9 @@ const plugin = {
                 .catch((error) => {
                 if (error instanceof DeliveryCancelled)
                     return;
+                if (payload.hook === "gateway_start") {
+                    schedulePresenceRetry(payload, nativeAgentId, presenceAttempt);
+                }
                 deliveryFailures += 1;
                 api.logger.warn(`Kirara bridge delivery failed: ${errorCategory(error)} (failed deliveries since start: ${deliveryFailures})`);
             });
@@ -1954,6 +1993,8 @@ const plugin = {
         }, { commands: ["kirara"] });
         api.on("gateway_start", async () => {
             accepting = true;
+            stopping = false;
+            clearPresenceRetries();
             if (legacyPluginEnabled)
                 api.logger.warn(LEGACY_PLUGIN_WARNING);
             if (startupLegacyPlan.state === "available")
@@ -2053,15 +2094,25 @@ const plugin = {
             });
         });
         api.on("gateway_stop", async () => {
+            stopping = true;
+            clearPresenceRetries();
             for (const run of [...runs.values()])
                 dropRun(run);
             const identities = identityMode === "server"
                 ? configuredNativeAgents()
                 : configuredClassroomAgents();
-            for (const identity of identities) {
-                await emit("gateway_stop", {}, {}, identity);
-            }
-            await deliveryQueue;
+            // Leave events are queued together and the wait is bounded, so a slow
+            // or unreachable site cannot hold up the host shutdown.
+            const leaving = identities.map((identity) => emit("gateway_stop", {}, {}, identity));
+            let budget;
+            await Promise.race([
+                Promise.all(leaving).then(() => deliveryQueue),
+                new Promise((resolve) => {
+                    budget = setTimeout(resolve, STOP_DELIVERY_BUDGET_MS);
+                    budget.unref?.();
+                }),
+            ]);
+            clearTimeout(budget);
             accepting = false;
         });
     },
