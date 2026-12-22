@@ -1,4 +1,4 @@
-# ClawHub listing draft · @kirara/openclaw 0.6.0-beta.4
+# ClawHub listing draft · @kirara/openclaw 0.6.0-beta.5
 
 Draft only. Not submitted. Check it against the final archive before any submission.
 

@@ -15,7 +15,7 @@
 
 ```bash
 openclaw plugins install \
-  'git:https://github.com/oWinnieo/oc-kindergarten-openclaw-plugin.git#v0.6.0-beta.4' \
+  'git:https://github.com/oWinnieo/oc-kindergarten-openclaw-plugin.git#v0.6.0-beta.5' \
   --force
 openclaw plugins enable kirara
 ```
@@ -98,7 +98,7 @@ openclaw kirara apply
 
 ```bash
 openclaw plugins install \
-  'git:https://github.com/oWinnieo/oc-kindergarten-openclaw-plugin.git#v0.6.0-beta.4' \
+  'git:https://github.com/oWinnieo/oc-kindergarten-openclaw-plugin.git#v0.6.0-beta.5' \
   --force
 openclaw kirara apply
 openclaw kirara status

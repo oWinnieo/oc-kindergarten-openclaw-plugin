@@ -431,7 +431,7 @@ test("duplicate run starts merge per Agent and run; distinct runs never merge", 
 test("retries reuse the same bridgeEventId", async () => {
   let attempts = 0;
   const site = await startDouble((entry) => {
-    if (entry.path !== "/api/openclaw/events") return undefined;
+    if (entry.path !== "/api/openclaw/events" || entry.json?.hook !== "before_tool_call") return undefined;
     attempts += 1;
     return attempts === 1 ? { status: 503, body: "SERVER-BODY-MARKER" } : undefined;
   });
@@ -551,7 +551,8 @@ test("previews check consent first and stay off on every failure", async () => {
     redirect: (origin) => ({ status: 302, headers: { location: `${origin}/api/runtime/reply-consent-2` } }),
     otherAgent: () => ({ body: JSON.stringify({ enabled: true, nativeAgentId: "other" }) }),
     timeout: async () => {
-      await new Promise((resolve) => setTimeout(resolve, 2_600));
+      // Longer than the 8 s consent limit.
+      await new Promise((resolve) => setTimeout(resolve, 8_200));
       return { body: JSON.stringify({ enabled: true }) };
     },
   };
@@ -851,5 +852,138 @@ test("Agents keyed in agents.entries (newer OpenClaw) can pair and report status
     process.stdout.write = originalWrite;
     process.stderr.write = originalErr;
     await site.close();
+  }
+});
+
+// Slow cross-border links: fetch doubles that answer after a delay and honour aborts.
+function delayedFetch(respond) {
+  const calls = [];
+  const fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push(body);
+    const outcome = respond(body, calls);
+    if (outcome.fail) throw new TypeError("fetch failed");
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => resolve(Response.json({ ok: true })), outcome.delayMs ?? 0);
+      init.signal?.addEventListener("abort", () => {
+        clearTimeout(timer);
+        reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+      });
+    });
+  };
+  return { fetch, calls };
+}
+
+const slowHarness = () =>
+  createHarness({
+    credentials: { [`openclaw:${M.nativeAgent}`]: tokenA },
+    credentialRuntimeInstanceIds: { [`openclaw:${M.nativeAgent}`]: "rt" },
+  });
+
+async function advance(totalMs, stepMs = 250) {
+  for (let elapsed = 0; elapsed < totalMs; elapsed += stepMs) {
+    mock.timers.tick(stepMs);
+    for (let index = 0; index < 20; index += 1) await Promise.resolve();
+  }
+}
+
+test("a site that answers after several seconds still receives the event once", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const originalFetch = globalThis.fetch;
+  const double = delayedFetch(() => ({ delayMs: 6_000 }));
+  globalThis.fetch = double.fetch;
+  try {
+    const harness = slowHarness();
+    void harness.hooks.get("gateway_start")({});
+    await advance(7_000);
+    const starts = double.calls.filter(({ hook }) => hook === "gateway_start");
+    assert.equal(starts.length, 1);
+    assert.deepEqual(harness.warnings.filter((line) => line.includes("delivery failed")), []);
+  } finally {
+    globalThis.fetch = originalFetch;
+    mock.timers.reset();
+  }
+});
+
+test("an undelivered Gateway start is sent again later with the same event ID", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const originalFetch = globalThis.fetch;
+  const double = delayedFetch((_body, calls) => ({ fail: calls.length <= 3 }));
+  globalThis.fetch = double.fetch;
+  try {
+    const harness = slowHarness();
+    void harness.hooks.get("gateway_start")({});
+    await advance(5_000);
+    assert.equal(double.calls.length, 3);
+    await advance(29_000);
+    assert.equal(double.calls.length, 3);
+    await advance(2_000);
+    assert.equal(double.calls.length, 4);
+    const ids = new Set(double.calls.map(({ bridgeEventId }) => bridgeEventId));
+    assert.equal(ids.size, 1);
+    // Delivered: nothing more is scheduled.
+    await advance(150_000, 5_000);
+    assert.equal(double.calls.length, 4);
+  } finally {
+    globalThis.fetch = originalFetch;
+    mock.timers.reset();
+  }
+});
+
+test("Gateway stop stays bounded when the site hangs and cancels later resends", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const originalFetch = globalThis.fetch;
+  const double = delayedFetch((body) =>
+    body.hook === "gateway_start" ? { fail: true } : { delayMs: 60_000 },
+  );
+  globalThis.fetch = double.fetch;
+  try {
+    const harness = slowHarness();
+    void harness.hooks.get("gateway_start")({});
+    await advance(5_000);
+    let stopped = false;
+    void harness.hooks.get("gateway_stop")({}).then(() => {
+      stopped = true;
+    });
+    await advance(8_250);
+    assert.equal(stopped, true);
+    const before = double.calls.length;
+    await advance(150_000, 5_000);
+    assert.equal(double.calls.filter(({ hook }) => hook === "gateway_start").length, 3);
+    assert.equal(double.calls.length, before);
+  } finally {
+    globalThis.fetch = originalFetch;
+    mock.timers.reset();
+  }
+});
+
+test("every Agent leaves within the stop budget on a slow site", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const originalFetch = globalThis.fetch;
+  const delivered = [];
+  const double = delayedFetch((body) => {
+    if (body.hook === "gateway_stop") setTimeout(() => delivered.push(body.nativeAgentId), 2_500);
+    return { delayMs: 2_500 };
+  });
+  globalThis.fetch = double.fetch;
+  try {
+    const ids = ["a1", "a2", "a3"];
+    const harness = createHarness(
+      {
+        credentials: Object.fromEntries(ids.map((id) => [`openclaw:${id}`, tokenA])),
+        credentialRuntimeInstanceIds: Object.fromEntries(ids.map((id) => [`openclaw:${id}`, "rt"])),
+      },
+      { agents: { list: ids.map((id) => ({ id })) } },
+    );
+    let stopped = false;
+    void harness.hooks.get("gateway_stop")({}).then(() => {
+      stopped = true;
+    });
+    await advance(3_000);
+    assert.equal(stopped, true);
+    assert.deepEqual(delivered.sort(), ids);
+  } finally {
+    globalThis.fetch = originalFetch;
+    mock.timers.reset();
   }
 });
