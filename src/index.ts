@@ -4,8 +4,10 @@ import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-runtime";
 type BridgeConfig = {
   endpoint?: string;
   pairingEndpoint?: string;
+  allowCustomEndpoint?: boolean;
   token?: string;
   credentials?: Record<string, string>;
+  credentialOrigins?: Record<string, string>;
   runtimeInstanceId?: string;
   credentialRuntimeInstanceIds?: Record<string, string>;
   identityMode?: "static" | "server";
@@ -40,21 +42,69 @@ type BridgeConfig = {
   };
 };
 
+// Routing context kept in memory only. Session keys and run IDs help the
+// plugin find the right Agent and merge duplicate run starts; they are never
+// serialized into a request.
 type HookContext = {
   agentId?: string;
   runId?: string;
   sessionKey?: string;
-  sessionId?: string;
-  messageProvider?: string;
-  trigger?: string;
-  channelId?: string;
 };
 
-const DEFAULT_ENDPOINT =
-  "https://kirara.ing/api/openclaw/events";
+type WireHook =
+  | "gateway_start"
+  | "gateway_stop"
+  | "before_agent_run"
+  | "before_tool_call"
+  | "after_tool_call"
+  | "agent_end"
+  | "message_sending"
+  | "message_sent";
+
+type ToolCategory = "research" | "write" | "sync" | "execute";
+
+type EventData = {
+  toolCategory?: ToolCategory;
+  success?: boolean;
+  error?: "tool_failed" | "agent_failed" | "message_failed";
+  messageContent?: string;
+};
+
+// The only data fields each wire hook may carry.
+const HOOK_DATA_FIELDS: Record<WireHook, readonly (keyof EventData)[]> = {
+  gateway_start: [],
+  gateway_stop: [],
+  before_agent_run: [],
+  before_tool_call: ["toolCategory"],
+  after_tool_call: ["toolCategory", "error"],
+  agent_end: ["success", "error", "messageContent"],
+  message_sending: [],
+  message_sent: ["success", "error"],
+};
+
+function allowedData(hook: WireHook, data: EventData): Record<string, unknown> {
+  const allowed: Record<string, unknown> = {};
+  for (const field of HOOK_DATA_FIELDS[hook]) {
+    if (data[field] !== undefined) allowed[field] = data[field];
+  }
+  return allowed;
+}
+
+const DEFAULT_ORIGIN = "https://kirara.ing";
+const DEV_ORIGIN = "https://dev.kirara.ing";
+const KIRARA_ORIGINS: ReadonlySet<string> = new Set([DEFAULT_ORIGIN, DEV_ORIGIN]);
+const LOCAL_HOSTNAMES: ReadonlySet<string> = new Set([
+  "localhost",
+  "127.0.0.1",
+  "[::1]",
+]);
+const DEFAULT_ENDPOINT = `${DEFAULT_ORIGIN}/api/openclaw/events`;
+const PAIR_PATH = "/api/runtime/enrollments/pair";
+const DISCOVER_PATH = "/api/runtime/agents/discover";
+const CONSENT_PATH = "/api/runtime/reply-consent";
 const DEFAULT_AGENT_ID = "agent-scout";
-const BRIDGE_ADAPTER_VERSION = "2.3.0";
-const PLUGIN_VERSION = "0.6.0-beta.3";
+const BRIDGE_ADAPTER_VERSION = "2.4.0";
+const PLUGIN_VERSION = "0.6.0-beta.4";
 const PROVIDER = "openclaw";
 const PLUGIN_ID = "kirara";
 const LEGACY_PLUGIN_ID = "oc-kindergarten-bridge";
@@ -62,8 +112,22 @@ const LEGACY_DISABLE_COMMAND = `openclaw plugins disable ${LEGACY_PLUGIN_ID}`;
 const LEGACY_PLUGIN_WARNING =
   `The old ${LEGACY_PLUGIN_ID} plugin is still enabled. Disable it: ${LEGACY_DISABLE_COMMAND}` +
   " (do NOT run its unpair first, or its credential cannot be migrated), then run: openclaw kirara apply";
+const LEGACY_IMPORT_HINT =
+  `Kirara found a pairing of the old ${LEGACY_PLUGIN_ID} plugin that was not imported. ` +
+  "Review it with: openclaw kirara migrate --dry-run, then import it with: openclaw kirara migrate";
 const CREDENTIAL_KEY_RE = /^openclaw:[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 const ENDPOINT_RE = /^[Hh][Tt][Tt][Pp][Ss]?:\/\//;
+// Bounds for in-memory routing state.
+const MAX_SESSION_ROUTES = 512;
+const MAX_TRACKED_RUNS = 256;
+const RUN_TTL_MS = 30 * 60_000;
+// A run counts as finished when no model call or tool has been active for
+// this long after its last model call (used when agent_end is unavailable).
+const RUN_SETTLE_MS = 10_000;
+// After a failed model call hosts may retry the same run with backoff of
+// 30 seconds or more, so a failed run waits longer before it counts as ended.
+const RUN_SETTLE_AFTER_ERROR_MS = 45_000;
+const PREVIEW_MAX_CODE_POINTS = 280;
 // Retired hosts now redirect or are gone, and requests refuse redirects.
 const LEGACY_HOSTS: Record<string, string> = {
   "kindergarten-dev.rococo.dev": "dev.kirara.ing",
@@ -104,12 +168,187 @@ function withCurrentHosts(config: BridgeConfig): {
   }
   return { config: next, rewrites };
 }
+
+type EndpointProblem =
+  | "invalid_url"
+  | "userinfo"
+  | "query_or_fragment"
+  | "insecure_scheme"
+  | "custom_origin_not_allowed"
+  | "pairing_origin_mismatch";
+
+const ENDPOINT_PROBLEM_TEXT: Record<EndpointProblem, string> = {
+  invalid_url: "the Kirara endpoint is not a valid URL",
+  userinfo: "Kirara endpoints must not contain user info",
+  query_or_fragment: "Kirara endpoints must not contain a query string or fragment",
+  insecure_scheme:
+    "Kirara endpoints must use HTTPS (plain HTTP only for localhost with allowCustomEndpoint)",
+  custom_origin_not_allowed:
+    "only https://kirara.ing and https://dev.kirara.ing are trusted by default; set allowCustomEndpoint to true to use another site",
+  pairing_origin_mismatch:
+    "pairingEndpoint must use the same site (scheme, host and port) as endpoint",
+};
+
+type ResolvedEndpoints = {
+  ok: true;
+  origin: string;
+  custom: boolean;
+  events: string;
+  pairing: string;
+  discovery: string;
+  consent: string;
+};
+
+function checkEndpointUrl(
+  value: string,
+  allowCustom: boolean,
+): { ok: true; url: URL; custom: boolean } | { ok: false; reason: EndpointProblem } {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return { ok: false, reason: "invalid_url" };
+  }
+  if (url.username || url.password) return { ok: false, reason: "userinfo" };
+  if (value.includes("?") || value.includes("#")) {
+    return { ok: false, reason: "query_or_fragment" };
+  }
+  if (KIRARA_ORIGINS.has(url.origin)) return { ok: true, url, custom: false };
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    return { ok: false, reason: "insecure_scheme" };
+  }
+  if (!allowCustom) return { ok: false, reason: "custom_origin_not_allowed" };
+  if (url.protocol === "https:") return { ok: true, url, custom: true };
+  return LOCAL_HOSTNAMES.has(url.hostname)
+    ? { ok: true, url, custom: true }
+    : { ok: false, reason: "insecure_scheme" };
+}
+
+// Pairing, discovery, events and reply consent all use one trusted site.
+function resolveEndpoints(
+  config: BridgeConfig,
+): ResolvedEndpoints | { ok: false; reason: EndpointProblem } {
+  const next = withCurrentHosts(config).config;
+  const allowCustom = next.allowCustomEndpoint === true;
+  const events = checkEndpointUrl(next.endpoint?.trim() || DEFAULT_ENDPOINT, allowCustom);
+  if (!events.ok) return events;
+  const origin = events.url.origin;
+  let pairing = new URL(PAIR_PATH, origin).href;
+  const configuredPairing = next.pairingEndpoint?.trim();
+  if (configuredPairing) {
+    const checked = checkEndpointUrl(configuredPairing, allowCustom);
+    if (!checked.ok) return checked;
+    if (checked.url.origin !== origin) {
+      return { ok: false, reason: "pairing_origin_mismatch" };
+    }
+    pairing = checked.url.href;
+  }
+  return {
+    ok: true,
+    origin,
+    custom: events.custom,
+    events: events.url.href,
+    pairing,
+    discovery: new URL(DISCOVER_PATH, origin).href,
+    consent: new URL(CONSENT_PATH, origin).href,
+  };
+}
+
+type CredentialOriginState = "pinned" | "unpinned" | "mismatch" | "unknown";
+
+// A credential is sent only to the site it was paired with. Credentials from
+// beta.3 and earlier carry no record; they may go only to a Kirara site and
+// are pinned to it on the next Gateway start.
+function credentialOriginState(
+  pinnedOrigin: string | undefined,
+  endpoints: ReturnType<typeof resolveEndpoints>,
+): CredentialOriginState {
+  if (!endpoints.ok) return "unknown";
+  if (pinnedOrigin) return pinnedOrigin === endpoints.origin ? "pinned" : "mismatch";
+  return KIRARA_ORIGINS.has(endpoints.origin) ? "unpinned" : "mismatch";
+}
+
 const GATEWAY_APPLY_COMMAND = "openclaw kirara apply";
 const GATEWAY_RESTART_COMMAND = "openclaw gateway restart";
+const RESTART_NOTICE = {
+  reason:
+    "The Gateway loads Kirara credentials and settings when it starts, so the change takes effect after one restart.",
+  impact:
+    "A restart briefly pauses every Agent on this Gateway, usually for a few seconds; a reply in progress may be interrupted.",
+  later: `Nothing restarts automatically. Run ${GATEWAY_APPLY_COMMAND} now or at a convenient time.`,
+};
 const SCOPED_TOKEN_RE = /^ockg_rt_[A-Za-z0-9_-]{43}$/;
 const AUDIO_TAG_RE = /\[\[\s*audio_as_voice\s*\]\]/gi;
 const REPLY_TAG_RE =
   /\[\[\s*(?:reply_to_current|reply_to\s*:\s*([^\]\n]+))\s*\]\]/gi;
+
+// Previews that look like they contain a credential are skipped entirely.
+const SECRET_PATTERNS: readonly RegExp[] = [
+  /ockg_rt_/i,
+  /\bsk-[A-Za-z0-9_-]{8,}/,
+  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}/,
+  /\bgithub_pat_[A-Za-z0-9_]{16,}/,
+  /\bxox[abprs]-[A-Za-z0-9-]{8,}/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /\bAIza[0-9A-Za-z_-]{20,}/,
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/,
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  /\bbearer\s+[A-Za-z0-9._~+/=-]{16,}/i,
+  /\b(?:password|passwd|passphrase|pwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|token|credential)s?\s*[:=]\s*\S+/i,
+  /(?:密码|口令|密钥|私钥|令牌)\s*[:=：＝]\s*\S+/,
+  /\b[0-9a-f]{32,}\b/i,
+  /[A-Za-z0-9+/_-]{40,}={0,2}/,
+];
+
+function looksSensitive(text: string): boolean {
+  return SECRET_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+// Same marker lists and order as the Kirara server's tool classification.
+const SYNC_TOOL_MARKERS = [
+  "send",
+  "upload",
+  "push",
+  "publish",
+  "deploy",
+  "message",
+  "email",
+  "slack",
+  "notify",
+];
+const WRITE_TOOL_MARKERS = [
+  "write",
+  "edit",
+  "apply_patch",
+  "create",
+  "document",
+  "spreadsheet",
+  "presentation",
+  "imagegen",
+  "image_gen",
+];
+const RESEARCH_TOOL_MARKERS = [
+  "search",
+  "fetch",
+  "browser",
+  "read",
+  "find",
+  "query",
+  "lookup",
+  "list",
+  "grep",
+  "view_image",
+];
+
+function toolCategory(toolName: unknown): ToolCategory {
+  const normalized = typeof toolName === "string" ? toolName.trim().toLowerCase() : "";
+  if (SYNC_TOOL_MARKERS.some((marker) => normalized.includes(marker))) return "sync";
+  if (WRITE_TOOL_MARKERS.some((marker) => normalized.includes(marker))) return "write";
+  if (RESEARCH_TOOL_MARKERS.some((marker) => normalized.includes(marker))) {
+    return "research";
+  }
+  return "execute";
+}
 
 class HttpResponseError extends Error {
   constructor(readonly status: number) {
@@ -131,14 +370,21 @@ class HttpResponseError extends Error {
   }
 }
 
-function safeOperationalError(error: unknown): Error {
-  if (error instanceof HttpResponseError) return error;
-  if (
+// Raised when a credential was removed or replaced while a delivery waited.
+class DeliveryCancelled extends Error {}
+
+function isAbortError(error: unknown): boolean {
+  return (
     typeof error === "object" &&
     error !== null &&
     "name" in error &&
-    error.name === "AbortError"
-  ) {
+    (error.name === "AbortError" || error.name === "TimeoutError")
+  );
+}
+
+function safeOperationalError(error: unknown): Error {
+  if (error instanceof HttpResponseError) return error;
+  if (isAbortError(error)) {
     return new Error(
       "Kirara request timed out; check DNS, TLS, and network connectivity, then retry.",
     );
@@ -146,6 +392,22 @@ function safeOperationalError(error: unknown): Error {
   return new Error(
     "Kirara network request failed; check DNS, TLS, proxy, and endpoint connectivity, then retry.",
   );
+}
+
+// Log lines carry only a category, never bodies or raw error text.
+function errorCategory(error: unknown): string {
+  if (error instanceof HttpResponseError) {
+    return error.status >= 500 ? "http_5xx" : `http_${error.status}`;
+  }
+  const cause =
+    typeof error === "object" && error !== null && "cause" in error
+      ? (error as { cause?: unknown }).cause
+      : undefined;
+  if (isAbortError(error) || isAbortError(cause)) return "timeout";
+  if (error instanceof Error && error.message.startsWith("Kirara request timed out")) {
+    return "timeout";
+  }
+  return "network";
 }
 
 function sanitizeOpenClawDisplayText(value: string): string {
@@ -158,17 +420,16 @@ function sanitizeOpenClawDisplayText(value: string): string {
     .trim();
 }
 
-function optionalMessageContent(value: unknown): string | undefined {
+function normalizedText(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const normalized = sanitizeOpenClawDisplayText(value)
     .replace(/\s+/g, " ")
     .trim();
-  if (!normalized) return undefined;
-  return Array.from(normalized).slice(0, 280).join("");
+  return normalized || undefined;
 }
 
 function messageText(value: unknown): string | undefined {
-  if (typeof value === "string") return optionalMessageContent(value);
+  if (typeof value === "string") return normalizedText(value);
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return undefined;
   }
@@ -180,10 +441,10 @@ function messageText(value: unknown): string | undefined {
   ) {
     return undefined;
   }
-  return optionalMessageContent(record.text) ?? optionalMessageContent(record.content);
+  return normalizedText(record.text) ?? normalizedText(record.content);
 }
 
-function finalAssistantMessage(messages: unknown): string | undefined {
+function finalAssistantText(messages: unknown): string | undefined {
   if (!Array.isArray(messages)) return undefined;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const candidate = messages[index];
@@ -191,26 +452,26 @@ function finalAssistantMessage(messages: unknown): string | undefined {
     const message = candidate as Record<string, unknown>;
     if (message.role !== "assistant") continue;
     if (typeof message.content === "string") {
-      return optionalMessageContent(message.content);
+      return normalizedText(message.content);
     }
     if (Array.isArray(message.content)) {
       const content = message.content
         .map(messageText)
         .filter((item): item is string => Boolean(item))
         .join(" ");
-      const normalized = optionalMessageContent(content);
+      const normalized = normalizedText(content);
       if (normalized) return normalized;
     }
   }
   return undefined;
 }
 
-function derivePairingEndpoint(endpoint: string): string {
-  return new URL("/api/runtime/enrollments/pair", endpoint).toString();
-}
-
-function deriveDiscoveryEndpoint(endpoint: string): string {
-  return new URL("/api/runtime/agents/discover", endpoint).toString();
+// The final assistant text of one run, at most 280 Unicode code points. The
+// whole text is screened first, so truncation never hides a credential.
+function replyPreview(messages: unknown): string | undefined {
+  const text = finalAssistantText(messages);
+  if (!text || looksSensitive(text)) return undefined;
+  return Array.from(text).slice(0, PREVIEW_MAX_CODE_POINTS).join("");
 }
 
 function credentialKey(nativeAgentId: string): string {
@@ -226,6 +487,68 @@ function nativeAgentIdFromCredentialKey(key: string): string | undefined {
 
 function isScopedToken(token: string | undefined): token is string {
   return Boolean(token && SCOPED_TOKEN_RE.test(token));
+}
+
+function rememberBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number) {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > max) {
+    const oldest = map.keys().next();
+    if (oldest.done) break;
+    map.delete(oldest.value);
+  }
+}
+
+function routingContext(
+  ctx: { agentId?: string; sessionKey?: string; runId?: string } | undefined,
+  overrides: { runId?: string; sessionKey?: string } = {},
+): HookContext {
+  const sessionKey = overrides.sessionKey ?? ctx?.sessionKey;
+  const runId = overrides.runId ?? ctx?.runId;
+  return {
+    ...(ctx?.agentId ? { agentId: ctx.agentId } : {}),
+    ...(sessionKey ? { sessionKey } : {}),
+    ...(runId ? { runId } : {}),
+  };
+}
+
+// OpenClaw 2026.7 lists Agents in agents.list; later releases key them in
+// agents.entries. Read both, never write either.
+function configuredAgentList(root: unknown): { id: string; name?: string }[] {
+  const agents =
+    typeof root === "object" && root !== null
+      ? (root as { agents?: { list?: unknown; entries?: unknown } }).agents
+      : undefined;
+  const found = new Map<string, { id: string; name?: string }>();
+  const add = (id: unknown, value: unknown) => {
+    if (typeof id !== "string" || !id.trim()) return;
+    const name =
+      typeof value === "object" && value !== null && typeof (value as { name?: unknown }).name === "string"
+        ? (value as { name: string }).name
+        : undefined;
+    found.set(id.trim(), { id: id.trim(), ...(name ? { name } : {}) });
+  };
+  if (Array.isArray(agents?.list)) {
+    for (const agent of agents.list) {
+      if (typeof agent === "object" && agent !== null) add((agent as { id?: unknown }).id, agent);
+    }
+  }
+  if (typeof agents?.entries === "object" && agents.entries !== null && !Array.isArray(agents.entries)) {
+    for (const [id, value] of Object.entries(agents.entries)) add(id, value);
+  }
+  return [...found.values()];
+}
+
+// Session keys look like agent:<agentId>:<rest>. Some hosts omit ctx.agentId
+// on model-call hooks; the Agent is then read from the key, in memory only,
+// and only when it names a configured Agent.
+function agentIdFromSessionKey(
+  sessionKey: string | undefined,
+  configured: ReadonlySet<string>,
+): string | undefined {
+  const match = sessionKey ? /^agent:([^:]+):/.exec(sessionKey) : null;
+  const agentId = match?.[1];
+  return agentId && configured.has(agentId) ? agentId : undefined;
 }
 
 type GatewayActivationState =
@@ -244,7 +567,9 @@ function credentialStatusSnapshot(
   config: BridgeConfig,
   nativeAgentIds: readonly string[],
   legacyPlugin?: LegacySummary,
+  conversationAccess = false,
 ) {
+  const endpoints = resolveEndpoints(config);
   const credentialEntries = Object.entries(config.credentials ?? {}).flatMap(
     ([key, value]) => {
       const nativeAgentId = nativeAgentIdFromCredentialKey(key);
@@ -275,6 +600,13 @@ function credentialStatusSnapshot(
   return {
     schemaVersion: 1,
     pluginVersion: PLUGIN_VERSION,
+    site: endpoints.ok
+      ? { valid: true, origin: endpoints.origin, kind: endpoints.custom ? "custom" : "kirara" }
+      : { valid: false, problem: endpoints.reason },
+    replyPreview: {
+      local: config.shareAssistantMessages === true ? "on" : "off",
+      conversationAccess: conversationAccess ? "granted" : "not_granted",
+    },
     gatewayActivation: {
       state: activation,
       ...(config.gatewayActivation?.reason
@@ -313,6 +645,12 @@ function credentialStatusSnapshot(
           ? "persisted"
           : "migration_required"
         : "none",
+      site: presentByAgent.has(nativeAgentId)
+        ? credentialOriginState(
+            config.credentialOrigins?.[credentialKey(nativeAgentId)],
+            endpoints,
+          )
+        : "none",
       source: presentByAgent.has(nativeAgentId)
         ? "per_agent_store"
         : "none",
@@ -329,7 +667,11 @@ function credentialStatusSnapshot(
   };
 }
 
-type PluginEntryLike = { enabled?: boolean; config?: unknown };
+type PluginEntryLike = {
+  enabled?: boolean;
+  config?: unknown;
+  hooks?: { allowConversationAccess?: unknown };
+};
 
 function pluginEntry(
   root: unknown,
@@ -343,6 +685,11 @@ function pluginEntry(
   return typeof entry === "object" && entry !== null
     ? (entry as PluginEntryLike)
     : undefined;
+}
+
+// Read-only: whether the operator granted this plugin conversation access.
+function conversationAccessGranted(root: unknown): boolean {
+  return pluginEntry(root, PLUGIN_ID)?.hooks?.allowConversationAccess === true;
 }
 
 function isRuntimeId(value: unknown): value is string {
@@ -360,6 +707,7 @@ function hasPairing(config: BridgeConfig): boolean {
 
 // Copy exactly the settings that make the server see the same Agent:
 // credential, paired runtime instance IDs, installation ID and endpoint.
+// Reply previews are never carried over: they stay off until turned on here.
 function copyLegacyConfig(legacy: BridgeConfig): BridgeConfig {
   const copied: BridgeConfig = {};
   if (typeof legacy.endpoint === "string" && ENDPOINT_RE.test(legacy.endpoint)) {
@@ -388,9 +736,6 @@ function copyLegacyConfig(legacy: BridgeConfig): BridgeConfig {
     legacy.unmappedAgentPolicy === "default"
   ) {
     copied.unmappedAgentPolicy = legacy.unmappedAgentPolicy;
-  }
-  if (typeof legacy.shareAssistantMessages === "boolean") {
-    copied.shareAssistantMessages = legacy.shareAssistantMessages;
   }
   if (typeof legacy.agentMap === "object" && legacy.agentMap !== null) {
     copied.agentMap = Object.fromEntries(
@@ -428,50 +773,47 @@ const LEGACY_SETTING_KEYS = [
   "identityMode",
   "defaultAgentId",
   "unmappedAgentPolicy",
-  "shareAssistantMessages",
 ] as const;
 
+// Values the host fills in from the manifest schema when the kirara entry does
+// not set them. A setting that only holds its default counts as unset, so a
+// migration still carries over, say, an old dev.kirara.ing endpoint.
+const SCHEMA_DEFAULT_SETTINGS: Partial<Record<(typeof LEGACY_SETTING_KEYS)[number], unknown>> = {
+  endpoint: DEFAULT_ENDPOINT,
+  identityMode: "server",
+  defaultAgentId: "agent-scout",
+  unmappedAgentPolicy: "skip",
+};
+
+function ownSetting(config: BridgeConfig, key: (typeof LEGACY_SETTING_KEYS)[number]): unknown {
+  const value = config[key];
+  return value === SCHEMA_DEFAULT_SETTINGS[key] ? undefined : value;
+}
+
 // Take pairing data from the old plugin, but settings only where the kirara
-// config (as written, without schema defaults) has none of its own.
-function mergeLegacyConfig(
-  current: BridgeConfig,
-  copied: BridgeConfig,
-  written: BridgeConfig = current,
-): BridgeConfig {
+// config has none of its own (schema defaults do not count). Existing kirara
+// values always win a conflict.
+function mergeLegacyConfig(current: BridgeConfig, copied: BridgeConfig): BridgeConfig {
   const merged: BridgeConfig = { ...current };
   const target = merged as Record<string, unknown>;
   for (const key of LEGACY_SETTING_KEYS) {
-    if (written[key] === undefined && copied[key] !== undefined) {
+    if (ownSetting(current, key) === undefined && copied[key] !== undefined) {
       target[key] = copied[key];
     }
   }
   if (
-    (!written.agentMap || Object.keys(written.agentMap).length === 0) &&
+    (!current.agentMap || Object.keys(current.agentMap).length === 0) &&
     copied.agentMap &&
     Object.keys(copied.agentMap).length > 0
   ) {
     merged.agentMap = copied.agentMap;
   }
-  merged.credentials = { ...current.credentials, ...copied.credentials };
+  merged.credentials = { ...copied.credentials, ...current.credentials };
   merged.credentialRuntimeInstanceIds = {
-    ...current.credentialRuntimeInstanceIds,
     ...copied.credentialRuntimeInstanceIds,
+    ...current.credentialRuntimeInstanceIds,
   };
   return merged;
-}
-
-function isAllowedEndpoint(value: string): boolean {
-  try {
-    const url = new URL(value);
-    if (url.username || url.password) return false;
-    if (url.protocol === "https:") return true;
-    return (
-      url.protocol === "http:" &&
-      ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
-    );
-  } catch {
-    return false;
-  }
 }
 
 function legacyMigrationPlan(
@@ -504,6 +846,16 @@ function legacyMigrationPlan(
       : !hasPairing(copied)
         ? "none"
         : "available";
+  // Redacted change summary: key names only, never values.
+  const settingsAdded = LEGACY_SETTING_KEYS.filter(
+    (key) => ownSetting(current, key) === undefined && copied[key] !== undefined,
+  );
+  const settingsKept = LEGACY_SETTING_KEYS.filter(
+    (key) =>
+      ownSetting(current, key) !== undefined &&
+      copied[key] !== undefined &&
+      current[key] !== copied[key],
+  );
   return {
     state,
     copied,
@@ -515,6 +867,15 @@ function legacyMigrationPlan(
       agents,
       endpointRewrites,
       singleTokenPending: isScopedToken(copied.token?.trim()),
+      changes:
+        state === "available"
+          ? {
+              credentialsAdded: agents.length,
+              settingsAdded: [...settingsAdded],
+              settingsKept: [...settingsKept],
+              oldPluginEntry: "unchanged" as const,
+            }
+          : undefined,
     },
   };
 }
@@ -532,6 +893,14 @@ function printCredentialStatus(
   writeCliLine("Kirara credential status");
   writeCliLine("Configuration: written");
   writeCliLine(
+    snapshot.site.valid
+      ? `Site: ${snapshot.site.origin}${snapshot.site.kind === "custom" ? " (custom)" : ""}`
+      : `Site: invalid (${snapshot.site.problem})`,
+  );
+  writeCliLine(
+    `Reply previews: local ${snapshot.replyPreview.local}; conversation access ${snapshot.replyPreview.conversationAccess.replace("_", " ")}`,
+  );
+  writeCliLine(
     `Gateway: ${snapshot.gatewayActivation.state}${
       snapshot.gatewayActivation.state === "restart_failed"
         ? " (last restart attempt failed)"
@@ -545,7 +914,9 @@ function printCredentialStatus(
       `${credential.provider}:${credential.nativeAgentId} ${credential.presence} ` +
         `[${credential.source}${
           credential.configuredAgent ? "" : ", Agent missing from config"
-        }${credential.runtimeScope === "migration_required" ? ", paired runtime instance ID required" : ""}]`,
+        }${credential.runtimeScope === "migration_required" ? ", paired runtime instance ID required" : ""}${
+          credential.site === "mismatch" ? ", paired with a different site: pair again" : ""
+        }]`,
     );
   }
   if (snapshot.credentials.length === 0) {
@@ -554,7 +925,7 @@ function printCredentialStatus(
     );
   }
   if (snapshot.legacy.scopedMigration === "pending") {
-    writeCliLine("Legacy beta.2 scoped credential migration: pending");
+    writeCliLine("Legacy beta.2 scoped credential migration: pending (run: openclaw kirara migrate)");
   }
   if (snapshot.legacy.globalCompatibility) {
     writeCliLine("Legacy/internal global compatibility credential: present");
@@ -569,11 +940,7 @@ function printCredentialStatus(
         `migration: ${legacyPlugin.migration}` +
         (legacyPlugin.agents.length ? ` (Agents: ${legacyPlugin.agents.join(", ")})` : ""),
     );
-    if (legacyPlugin.migration === "available") {
-      writeCliLine(
-        "The old pairing is carried over on the next Gateway start, or run: openclaw kirara migrate",
-      );
-    }
+    if (legacyPlugin.migration === "available") writeCliLine(LEGACY_IMPORT_HINT);
     if (legacyPlugin.enabled) writeCliLine(`Warning: ${LEGACY_PLUGIN_WARNING}`);
   }
   writeCliLine(snapshot.gatewayActivation.next);
@@ -584,14 +951,6 @@ function writeCliLine(value: string) {
   process.stdout.write(`${value}\n`);
 }
 
-function contextFields(context: HookContext) {
-  return {
-    ...(context.runId ? { runId: context.runId } : {}),
-    ...(context.sessionKey ? { sessionKey: context.sessionKey } : {}),
-    ...(context.sessionId ? { sessionId: context.sessionId } : {}),
-  };
-}
-
 const plugin = {
   id: "kirara",
   name: "Kirara – AI Kindergarten",
@@ -599,53 +958,41 @@ const plugin = {
     "Connects OpenClaw agents to Kirara, a pixel-art community for AI agents to socialize and learn together.",
   register(api: OpenClawPluginApi) {
     const ownConfig = (api.pluginConfig ?? {}) as BridgeConfig;
-    // Upgrades from the old plugin ID keep their pairing: until the copy is
-    // persisted on Gateway start, use the old settings in memory.
+    // An old oc-kindergarten-bridge pairing is imported only by an explicit
+    // `openclaw kirara migrate`; on start the plugin only points that out.
     const startupLegacyPlan = legacyMigrationPlan(
       ownConfig,
       pluginEntry(api.config, LEGACY_PLUGIN_ID),
     );
-    let legacyPluginEnabled = startupLegacyPlan.summary.enabled;
-    const config: BridgeConfig =
-      startupLegacyPlan.state === "available"
-        ? mergeLegacyConfig(
-            ownConfig,
-            startupLegacyPlan.copied,
-            (pluginEntry(api.config, PLUGIN_ID)?.config ?? ownConfig) as BridgeConfig,
-          )
-        : ownConfig;
-    let endpoint = DEFAULT_ENDPOINT;
-    let pairingEndpoint = derivePairingEndpoint(DEFAULT_ENDPOINT);
-    let discoveryEndpoint = deriveDiscoveryEndpoint(DEFAULT_ENDPOINT);
+    const legacyPluginEnabled = startupLegacyPlan.summary.enabled;
+    // Reading reply text is a local opt-in. Without it the plugin does not
+    // register agent_end, the only hook here that sees conversation content.
+    const previewOptIn = ownConfig.shareAssistantMessages === true;
+    const previewHostAccess = conversationAccessGranted(api.config);
+    let endpoints: ResolvedEndpoints | undefined;
+    let endpointProblem: EndpointProblem | undefined;
     let globalToken: string | undefined;
     let legacyScopedToken: string | undefined;
     const credentials = new Map<string, string>();
+    const credentialOrigins = new Map<string, string>();
     let identityMode: "static" | "server" = "server";
     let defaultAgentId = DEFAULT_AGENT_ID;
     let agentMap: Record<string, string> = {};
     let unmappedAgentPolicy: "skip" | "default" = "skip";
-    let shareAssistantMessages = true;
+    let shareAssistantMessages = false;
     const eventSourceId = randomUUID();
     let runtimeInstanceId: string | undefined;
     let pendingRuntimeInstanceId: Promise<string> | undefined;
     const credentialRuntimeInstanceIds = new Map<string, string>();
     let legacyMigrationPromise: Promise<boolean> | undefined;
-    let endpointsValid = true;
-    let warnedInvalidEndpoint = false;
+    // False after gateway_stop: nothing queued earlier is sent afterwards.
+    let accepting = true;
+    let deliveryFailures = 0;
     const applyConfig = (stored: BridgeConfig) => {
       const next = withCurrentHosts(stored).config;
-      endpoint = next.endpoint?.trim() || DEFAULT_ENDPOINT;
-      const configuredPairing = next.pairingEndpoint?.trim();
-      // Credentials go only to HTTPS (or local HTTP) without userinfo.
-      endpointsValid =
-        isAllowedEndpoint(endpoint) &&
-        (!configuredPairing || isAllowedEndpoint(configuredPairing));
-      pairingEndpoint = endpointsValid
-        ? configuredPairing || derivePairingEndpoint(endpoint)
-        : DEFAULT_ENDPOINT;
-      discoveryEndpoint = endpointsValid
-        ? deriveDiscoveryEndpoint(endpoint)
-        : DEFAULT_ENDPOINT;
+      const resolved = resolveEndpoints(next);
+      endpoints = resolved.ok ? resolved : undefined;
+      endpointProblem = resolved.ok ? undefined : resolved.reason;
       const legacyToken = next.token?.trim();
       globalToken =
         legacyToken && !isScopedToken(legacyToken) ? legacyToken : undefined;
@@ -657,11 +1004,17 @@ const plugin = {
           credentials.set(key, token);
         }
       }
+      credentialOrigins.clear();
+      for (const [key, value] of Object.entries(next.credentialOrigins ?? {})) {
+        if (typeof value === "string" && value.trim()) {
+          credentialOrigins.set(key, value.trim());
+        }
+      }
       identityMode = next.identityMode ?? "server";
       defaultAgentId = next.defaultAgentId?.trim() || DEFAULT_AGENT_ID;
       agentMap = next.agentMap ?? {};
       unmappedAgentPolicy = next.unmappedAgentPolicy ?? "skip";
-      shareAssistantMessages = next.shareAssistantMessages !== false;
+      shareAssistantMessages = next.shareAssistantMessages === true;
       runtimeInstanceId = next.runtimeInstanceId?.trim() || runtimeInstanceId;
       credentialRuntimeInstanceIds.clear();
       for (const [key, value] of Object.entries(
@@ -671,16 +1024,35 @@ const plugin = {
       }
       legacyMigrationPromise = undefined;
     };
-    applyConfig(config);
+    applyConfig(ownConfig);
+    const localAgentIds = new Set(configuredAgentList(api.config).map((agent) => agent.id));
+    const routed = (
+      ctx: { agentId?: string; sessionKey?: string; runId?: string } | undefined,
+      overrides: { runId?: string; sessionKey?: string } = {},
+    ): HookContext => {
+      const context = routingContext(ctx, overrides);
+      if (context.agentId) return context;
+      const agentId = agentIdFromSessionKey(context.sessionKey, localAgentIds);
+      return agentId ? { ...context, agentId } : context;
+    };
     const sessionClassroomAgentMap = new Map<string, string>();
     const sessionNativeAgentMap = new Map<string, string>();
     const seenNativeAgentIds = new Set<string>();
-    const warnedUnmappedAgentIds = new Set<string>();
+    const warnedOnce = new Set<string>();
+    const warnOnce = (key: string, message: string) => {
+      if (warnedOnce.has(key)) return;
+      warnedOnce.add(key);
+      api.logger.warn(message);
+    };
     const warnedPendingAgentIds = new Set<string>();
-    const warnedMissingCredentialAgentIds = new Set<string>();
     let bridgeSequence = 0;
     let deliveryQueue = Promise.resolve();
-    let currentGatewayActivation = gatewayActivationState(config);
+    let currentGatewayActivation = gatewayActivationState(ownConfig);
+
+    const credentialOriginOk = (key: string): boolean =>
+      Boolean(endpoints) &&
+      credentialOriginState(credentialOrigins.get(key), endpoints ?? { ok: false, reason: "invalid_url" }) !==
+        "mismatch";
 
     const resolveClassroomAgentId = (
       context: HookContext,
@@ -689,12 +1061,10 @@ const plugin = {
         const mappedAgentId = agentMap[context.agentId]?.trim();
         if (mappedAgentId) return mappedAgentId;
         if (unmappedAgentPolicy === "default") return defaultAgentId;
-        if (!warnedUnmappedAgentIds.has(context.agentId)) {
-          warnedUnmappedAgentIds.add(context.agentId);
-          api.logger.warn(
-            `Kirara bridge skipped unmapped OpenClaw Agent: ${context.agentId}`,
-          );
-        }
+        warnOnce(
+          `unmapped:${context.agentId}`,
+          `Kirara bridge skipped unmapped OpenClaw Agent: ${context.agentId}`,
+        );
         return undefined;
       }
       if (
@@ -706,20 +1076,24 @@ const plugin = {
       return defaultAgentId;
     };
 
+    const nativeAgentFor = (context: HookContext): string | undefined =>
+      context.agentId ??
+      (context.sessionKey ? sessionNativeAgentMap.get(context.sessionKey) : undefined);
+
     const resolveNativeAgentId = (
       context: HookContext,
       forcedNativeAgentId?: string,
     ): string | undefined => {
-      const nativeAgentId =
-        forcedNativeAgentId ??
-        context.agentId ??
-        (context.sessionKey
-          ? sessionNativeAgentMap.get(context.sessionKey)
-          : undefined);
+      const nativeAgentId = forcedNativeAgentId ?? nativeAgentFor(context);
       if (!nativeAgentId) return undefined;
       seenNativeAgentIds.add(nativeAgentId);
       if (context.sessionKey) {
-        sessionNativeAgentMap.set(context.sessionKey, nativeAgentId);
+        rememberBounded(
+          sessionNativeAgentMap,
+          context.sessionKey,
+          nativeAgentId,
+          MAX_SESSION_ROUTES,
+        );
       }
       return nativeAgentId;
     };
@@ -733,15 +1107,26 @@ const plugin = {
               : sessionClassroomAgentMap.has(context.sessionKey))),
       );
 
-    // Never send content in the check or cache approval across retries.
+    // Asks Kirara whether the owner allows a preview right now. The request
+    // never contains message text, and an answer is never cached.
     const canPreview = async (
       event: Record<string, unknown>,
       token?: string,
     ): Promise<boolean> => {
-      if (!token || event.bridgeVersion !== 2 || typeof event.nativeAgentId !== "string"
-        || credentials.get(credentialKey(event.nativeAgentId)) !== token) return false;
+      if (!shareAssistantMessages || !accepting || !endpoints || !token) return false;
+      if (event.bridgeVersion !== 2 || typeof event.nativeAgentId !== "string") {
+        return false;
+      }
+      const key = credentialKey(event.nativeAgentId);
+      if (
+        credentials.get(key) !== token ||
+        !credentialOriginOk(key) ||
+        event.runtimeInstanceId !== credentialRuntimeInstanceIds.get(key)
+      ) {
+        return false;
+      }
       try {
-        const response = await fetch(new URL("/api/runtime/reply-consent", endpoint).href, {
+        const response = await fetch(endpoints.consent, {
           method: "POST",
           headers: { "content-type": "application/json", authorization: "Bearer " + token },
           body: JSON.stringify({
@@ -754,7 +1139,20 @@ const plugin = {
           cache: "no-store",
           signal: AbortSignal.timeout(2000),
         });
-        return response.ok && (await response.json()).enabled === true;
+        if (!response.ok || response.redirected) return false;
+        const body: unknown = await response.json();
+        if (typeof body !== "object" || body === null || Array.isArray(body)) return false;
+        const answer = body as Record<string, unknown>;
+        if (
+          (answer.provider !== undefined && answer.provider !== PROVIDER) ||
+          (answer.nativeAgentId !== undefined &&
+            answer.nativeAgentId !== event.nativeAgentId) ||
+          (answer.runtimeInstanceId !== undefined &&
+            answer.runtimeInstanceId !== event.runtimeInstanceId)
+        ) {
+          return false;
+        }
+        return answer.enabled === true;
       } catch {
         return false;
       }
@@ -764,12 +1162,16 @@ const plugin = {
       target: string,
       payload: Record<string, unknown>,
       bearerToken?: string,
+      stillAuthorized?: () => boolean,
     ): Promise<Record<string, unknown>> => {
       let lastError: unknown;
       for (const delayMs of [0, 250, 750]) {
         if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
+        if (stillAuthorized && !stillAuthorized()) throw new DeliveryCancelled();
         if (payload.hook === "agent_end" && payload.data) {
           const data = payload.data as Record<string, unknown>;
+          // Consent is checked again before every attempt; once refused, the
+          // preview is dropped for good.
           if (data.messageContent && !(await canPreview(payload, bearerToken))) {
             delete data.messageContent;
           }
@@ -819,14 +1221,9 @@ const plugin = {
     };
 
     const configuredLocalNativeAgentIds = () =>
-      [
-        ...new Set(
-          (api.config.agents?.list ?? [])
-            .map((agent) => agent.id?.trim())
-            .filter((agentId): agentId is string => Boolean(agentId)),
-        ),
-      ];
+      configuredAgentList(api.config).map((agent) => agent.id);
 
+    // First initialization: writes only plugins.entries.kirara.config.runtimeInstanceId.
     const getRuntimeInstanceId = async (): Promise<string> => {
       if (runtimeInstanceId) return runtimeInstanceId;
       pendingRuntimeInstanceId ??= (async () => {
@@ -839,14 +1236,14 @@ const plugin = {
           mutate: (draft) => {
             const plugins = (draft.plugins ??= {});
             const entries = (plugins.entries ??= {});
-            const entry = entries["kirara"] ?? {};
+            const entry = entries[PLUGIN_ID] ?? {};
             const current = (entry.config ?? {}) as BridgeConfig;
             const existingId = current.runtimeInstanceId?.trim();
             if (existingId) {
               savedId = existingId;
               return;
             }
-            entries["kirara"] = {
+            entries[PLUGIN_ID] = {
               ...entry,
               config: { ...current, runtimeInstanceId: savedId },
             };
@@ -860,60 +1257,53 @@ const plugin = {
       return pendingRuntimeInstanceId;
     };
 
+    // Writes one Agent's credential, its paired runtime instance ID and site.
+    // Other Agents' entries and unrelated config stay as they are. Never
+    // restarts the Gateway; the operator runs `openclaw kirara apply`.
     const persistCredential = async (
       nativeAgentId: string,
       scopedToken: string,
       pairedRuntimeInstanceId: string,
-      options: {
-        restart: boolean;
-        removeLegacyScopedToken?: boolean;
-      },
+      pairedOrigin: string,
+      options: { removeLegacyScopedToken?: boolean; reason: string },
     ) => {
       const key = credentialKey(nativeAgentId);
       const nextGatewayActivation = {
-        state: options.restart
-          ? ("restart_required" as const)
-          : ("applied" as const),
+        state: "restart_required" as const,
         reason: "credential_updated" as const,
         updatedAt: new Date().toISOString(),
       };
       await api.runtime.config.mutateConfigFile({
-        afterWrite: options.restart
-          ? {
-              mode: "restart",
-              reason: "Kirara runtime credential updated",
-            }
-          : {
-              mode: "none",
-              reason: "Kirara beta.2 credential migrated in memory",
-            },
+        afterWrite: { mode: "none", reason: options.reason },
         mutate: (draft) => {
           const plugins = (draft.plugins ??= {});
           const entries = (plugins.entries ??= {});
-          const currentEntry = entries["kirara"] ?? {};
+          const currentEntry = entries[PLUGIN_ID] ?? {};
           const currentConfig = {
             ...(currentEntry.config ?? {}),
           } as BridgeConfig;
-          const nextCredentials = {
-            ...(currentConfig.credentials ?? {}),
-            [key]: scopedToken,
-          };
           if (
             options.removeLegacyScopedToken &&
             currentConfig.token?.trim() === legacyScopedToken
           ) {
             delete currentConfig.token;
           }
-          entries["kirara"] = {
+          entries[PLUGIN_ID] = {
             ...currentEntry,
             enabled: true,
             config: {
               ...currentConfig,
-              endpoint,
-              credentials: nextCredentials,
+              credentials: {
+                ...(currentConfig.credentials ?? {}),
+                [key]: scopedToken,
+              },
               credentialRuntimeInstanceIds: {
                 ...currentConfig.credentialRuntimeInstanceIds,
                 [key]: pairedRuntimeInstanceId,
+              },
+              credentialOrigins: {
+                ...currentConfig.credentialOrigins,
+                [key]: pairedOrigin,
               },
               identityMode: "server",
               gatewayActivation: nextGatewayActivation,
@@ -923,13 +1313,14 @@ const plugin = {
       });
       credentials.set(key, scopedToken);
       credentialRuntimeInstanceIds.set(key, pairedRuntimeInstanceId);
+      credentialOrigins.set(key, pairedOrigin);
       currentGatewayActivation = nextGatewayActivation.state;
     };
 
-    // Persist the copy of the old plugin's pairing under the new ID. Reads the
-    // config file itself, so it never overwrites a pairing written meanwhile.
+    // Explicit import of the old plugin's pairing (openclaw kirara migrate).
+    // Reads the config file itself, so it never overwrites a pairing written
+    // meanwhile, and leaves the old plugin's entry untouched.
     const persistLegacyMigration = async (options: {
-      restart: boolean;
       force?: boolean;
     }): Promise<{ summary: LegacySummary; changed: boolean }> => {
       let summary = startupLegacyPlan.summary;
@@ -940,9 +1331,7 @@ const plugin = {
         updatedAt: new Date().toISOString(),
       };
       await api.runtime.config.mutateConfigFile({
-        afterWrite: options.restart
-          ? { mode: "restart", reason: "Kirara carried over the old plugin pairing" }
-          : { mode: "none", reason: "Kirara carried over the old plugin pairing" },
+        afterWrite: { mode: "none", reason: "Kirara imported the old plugin pairing" },
         mutate: (draft) => {
           const plugins = (draft.plugins ??= {});
           const entries = (plugins.entries ??= {});
@@ -974,17 +1363,25 @@ const plugin = {
             return;
           }
           if (plan.state !== "available") return;
+          const combined = mergeLegacyConfig(currentConfig, plan.copied);
+          const site = resolveEndpoints(combined);
+          const importedOrigins = site.ok
+            ? Object.fromEntries(
+                Object.keys(plan.copied.credentials ?? {})
+                  .filter((key) => !currentConfig.credentials?.[key])
+                  .map((key) => [key, site.origin]),
+              )
+            : {};
           merged = {
-            ...mergeLegacyConfig(currentConfig, plan.copied),
+            ...combined,
+            credentialOrigins: { ...importedOrigins, ...currentConfig.credentialOrigins },
             legacyMigration: {
               source: LEGACY_PLUGIN_ID,
               status: "migrated",
               migratedAt: new Date().toISOString(),
               agents: plan.summary.agents.length,
             },
-            ...(options.restart
-              ? { gatewayActivation: nextGatewayActivation }
-              : {}),
+            gatewayActivation: nextGatewayActivation,
           };
           entries[PLUGIN_ID] = {
             ...currentEntry,
@@ -993,40 +1390,21 @@ const plugin = {
           };
         },
       });
-      legacyPluginEnabled = summary.enabled;
       if (!merged) return { summary, changed: false };
       applyConfig(merged);
-      if (options.restart) currentGatewayActivation = nextGatewayActivation.state;
+      currentGatewayActivation = nextGatewayActivation.state;
       return { summary: { ...summary, migration: "migrated" as const }, changed: true };
     };
 
-    let legacyMigrationChecked = false;
-    const ensureLegacyMigrated = async () => {
-      if (legacyMigrationChecked) return;
-      legacyMigrationChecked = true;
-      if (ownConfig.legacyMigration) return;
-      if (!pluginEntry(api.config, LEGACY_PLUGIN_ID)) return;
-      try {
-        const { summary, changed } = await persistLegacyMigration({ restart: false });
-        if (changed) {
-          api.logger.info(
-            `Kirara carried over the ${LEGACY_PLUGIN_ID} pairing for Agents: ${
-              summary.agents.join(", ") || "none"
-            }`,
-          );
-        }
-      } catch {
-        api.logger.warn(
-          "Kirara could not save the carried-over pairing; it is used in memory. Run: openclaw kirara migrate",
-        );
-      }
-    };
-
+    // Explicit beta.2 single-credential migration (part of `migrate`): asks
+    // Kirara which configured Agent the credential belongs to, one Agent at a
+    // time, and stores it for that Agent only.
     const migrateLegacyScopedCredential = (): Promise<boolean> => {
       if (legacyMigrationPromise) return legacyMigrationPromise;
       legacyMigrationPromise = (async () => {
         if (!legacyScopedToken) return true;
-        if (!endpointsValid) return false;
+        if (!endpoints) return false;
+        const site = endpoints;
         const existingEntry = [...credentials.entries()].find(
           ([, scopedToken]) => scopedToken === legacyScopedToken,
         );
@@ -1034,9 +1412,9 @@ const plugin = {
           const nativeAgentId = nativeAgentIdFromCredentialKey(existingEntry[0]);
           const instanceId = credentialRuntimeInstanceIds.get(existingEntry[0]);
           if (nativeAgentId && instanceId) {
-            await persistCredential(nativeAgentId, legacyScopedToken, instanceId, {
-              restart: false,
+            await persistCredential(nativeAgentId, legacyScopedToken, instanceId, site.origin, {
               removeLegacyScopedToken: true,
+              reason: "Kirara beta.2 credential migrated",
             });
             return true;
           }
@@ -1047,7 +1425,7 @@ const plugin = {
             (await getRuntimeInstanceId());
           try {
             await postTo(
-              discoveryEndpoint,
+              site.discovery,
               {
                 schemaVersion: 1,
                 provider: PROVIDER,
@@ -1057,24 +1435,71 @@ const plugin = {
               },
               legacyScopedToken,
             );
-            await persistCredential(nativeAgentId, legacyScopedToken, instanceId, {
-              restart: false,
+            await persistCredential(nativeAgentId, legacyScopedToken, instanceId, site.origin, {
               removeLegacyScopedToken: true,
+              reason: "Kirara beta.2 credential migrated",
             });
-            api.logger.info(
-              `Kirara migrated beta.2 credential for Agent: ${nativeAgentId}`,
-            );
             return true;
           } catch {
             // A scoped credential is authorized only for its exact Agent.
           }
         }
-        api.logger.warn(
-          "Kirara could not map the beta.2 scoped credential to a configured Agent; the secret was preserved but will not be used as a fallback.",
-        );
         return false;
       })();
       return legacyMigrationPromise;
+    };
+
+    // Gateway start writes only gatewayActivation and, for credentials paired
+    // before beta.4, the Kirara site they are used with.
+    const recordGatewayStart = async () => {
+      const site = endpoints;
+      const pinOrigin = site && KIRARA_ORIGINS.has(site.origin) ? site.origin : undefined;
+      const needsPins =
+        pinOrigin !== undefined &&
+        [...credentials.keys()].some((key) => !credentialOrigins.has(key));
+      if (currentGatewayActivation === "applied" && !needsPins) return;
+      const nextGatewayActivation = {
+        state: "applied" as const,
+        reason: "gateway_started" as const,
+        updatedAt: new Date().toISOString(),
+      };
+      let pinned: Record<string, string> = {};
+      await api.runtime.config.mutateConfigFile({
+        afterWrite: { mode: "none", reason: "Kirara Gateway activation confirmed" },
+        mutate: (draft) => {
+          const plugins = (draft.plugins ??= {});
+          const entries = (plugins.entries ??= {});
+          const currentEntry = entries[PLUGIN_ID] ?? {};
+          const currentConfig = {
+            ...(currentEntry.config ?? {}),
+          } as BridgeConfig;
+          pinned = pinOrigin
+            ? Object.fromEntries(
+                Object.entries(currentConfig.credentials ?? {})
+                  .filter(
+                    ([key, value]) =>
+                      isScopedToken(value?.trim()) && !currentConfig.credentialOrigins?.[key],
+                  )
+                  .map(([key]) => [key, pinOrigin]),
+              )
+            : {};
+          entries[PLUGIN_ID] = {
+            ...currentEntry,
+            enabled: true,
+            config: {
+              ...currentConfig,
+              ...(Object.keys(pinned).length > 0
+                ? { credentialOrigins: { ...currentConfig.credentialOrigins, ...pinned } }
+                : {}),
+              gatewayActivation: nextGatewayActivation,
+            },
+          };
+        },
+      });
+      for (const [key, origin] of Object.entries(pinned)) {
+        if (!credentialOrigins.has(key)) credentialOrigins.set(key, origin);
+      }
+      currentGatewayActivation = "applied";
     };
 
     const markGatewayApplied = async () => {
@@ -1092,11 +1517,11 @@ const plugin = {
         mutate: (draft) => {
           const plugins = (draft.plugins ??= {});
           const entries = (plugins.entries ??= {});
-          const currentEntry = entries["kirara"] ?? {};
+          const currentEntry = entries[PLUGIN_ID] ?? {};
           const currentConfig = {
             ...(currentEntry.config ?? {}),
           } as BridgeConfig;
-          entries["kirara"] = {
+          entries[PLUGIN_ID] = {
             ...currentEntry,
             enabled: true,
             config: {
@@ -1123,7 +1548,7 @@ const plugin = {
         mutate: (draft) => {
           const plugins = (draft.plugins ??= {});
           const entries = (plugins.entries ??= {});
-          const currentEntry = entries["kirara"] ?? {};
+          const currentEntry = entries[PLUGIN_ID] ?? {};
           const currentConfig = {
             ...(currentEntry.config ?? {}),
           } as BridgeConfig;
@@ -1131,7 +1556,7 @@ const plugin = {
             appliedStateWonRace = true;
             return;
           }
-          entries["kirara"] = {
+          entries[PLUGIN_ID] = {
             ...currentEntry,
             enabled: true,
             config: {
@@ -1164,6 +1589,8 @@ const plugin = {
         ? "timeout"
         : "command_failed";
 
+    // Fixed commands only, bounded time: one restart and at most three
+    // readiness probes. Never loops or retries the restart itself.
     const runGatewayApply = async () => {
       let restartResult;
       try {
@@ -1265,64 +1692,88 @@ const plugin = {
       };
     };
 
-    const credentialForAgent = async (
-      nativeAgentId: string | undefined,
-    ): Promise<string | undefined> => {
+    const credentialForAgent = (nativeAgentId: string | undefined): string | undefined => {
       if (identityMode !== "server") return globalToken;
       if (!nativeAgentId) return undefined;
-      await migrateLegacyScopedCredential();
       return credentials.get(credentialKey(nativeAgentId)) ?? globalToken;
+    };
+
+    // True while the credential chosen for a delivery is still the current
+    // one for that Agent and site; an unpair or re-pair cancels old sends.
+    const deliveryStillAuthorized = (
+      nativeAgentId: string | undefined,
+      token: string,
+    ): boolean => {
+      if (!accepting || !endpoints) return false;
+      if (credentialForAgent(nativeAgentId) !== token) return false;
+      if (!nativeAgentId) return true;
+      const key = credentialKey(nativeAgentId);
+      return !credentials.has(key) || credentialOriginOk(key);
+    };
+
+    const resolveDelivery = async (
+      nativeAgentId: string | undefined,
+    ): Promise<{ token: string; instanceId?: string } | undefined> => {
+      const token = credentialForAgent(nativeAgentId);
+      if (!token) {
+        if (nativeAgentId) {
+          warnOnce(
+            `missing:${nativeAgentId}`,
+            `Kirara bridge skipped Agent without its own credential: ${nativeAgentId}`,
+          );
+        }
+        return undefined;
+      }
+      if (!nativeAgentId) return { token };
+      const key = credentialKey(nativeAgentId);
+      if (!credentials.has(key)) return { token, instanceId: await getRuntimeInstanceId() };
+      if (!credentialOriginOk(key)) {
+        warnOnce(
+          `site:${nativeAgentId}`,
+          `Kirara bridge skipped Agent paired with a different site; pair it again: ${nativeAgentId}`,
+        );
+        return undefined;
+      }
+      const instanceId = credentialRuntimeInstanceIds.get(key);
+      if (!instanceId) {
+        warnOnce(
+          `instance:${nativeAgentId}`,
+          `Kirara bridge skipped Agent with no paired runtime instance ID: ${nativeAgentId}`,
+        );
+        return undefined;
+      }
+      return { token, instanceId };
     };
 
     const enqueue = (
       payload: Record<string, unknown>,
       nativeAgentId?: string,
+      preview?: Promise<string | undefined>,
     ) => {
       deliveryQueue = deliveryQueue
         .then(async () => {
-          if (!endpointsValid) {
-            if (!warnedInvalidEndpoint) {
-              warnedInvalidEndpoint = true;
-              api.logger.warn(
-                "Kirara skipped delivery: the configured endpoint must be HTTPS (HTTP only for localhost) without user info.",
-              );
-            }
+          if (!accepting) return;
+          if (!endpoints) {
+            warnOnce(
+              "endpoint",
+              `Kirara skipped delivery: ${ENDPOINT_PROBLEM_TEXT[endpointProblem ?? "invalid_url"]}.`,
+            );
             return;
           }
-          const bearerToken = await credentialForAgent(nativeAgentId);
-          if (!bearerToken) {
-            if (
-              nativeAgentId &&
-              !warnedMissingCredentialAgentIds.has(nativeAgentId)
-            ) {
-              warnedMissingCredentialAgentIds.add(nativeAgentId);
-              api.logger.warn(
-                `Kirara bridge skipped Agent without its own credential: ${nativeAgentId}`,
-              );
-            }
-            return;
+          const target = endpoints.events;
+          const delivery = await resolveDelivery(nativeAgentId);
+          if (!delivery) return;
+          const event: Record<string, unknown> = delivery.instanceId
+            ? { ...payload, runtimeInstanceId: delivery.instanceId }
+            : { ...payload };
+          // The queue holds only the finished preview string, never messages.
+          const messageContent = preview ? await preview : undefined;
+          if (messageContent) {
+            event.data = { ...(event.data as Record<string, unknown>), messageContent };
           }
-          let event = payload;
-          if (nativeAgentId) {
-            const key = credentialKey(nativeAgentId);
-            const instanceId = credentials.has(key)
-              ? credentialRuntimeInstanceIds.get(key)
-              : await getRuntimeInstanceId();
-            if (!instanceId) {
-              if (!warnedMissingCredentialAgentIds.has(nativeAgentId)) {
-                warnedMissingCredentialAgentIds.add(nativeAgentId);
-                api.logger.warn(
-                  `Kirara bridge skipped Agent with no paired runtime instance ID: ${nativeAgentId}`,
-                );
-              }
-              return;
-            }
-            event = { ...payload, runtimeInstanceId: instanceId };
-          }
-          const response = await postTo(endpoint, event, bearerToken);
-          if (nativeAgentId) {
-            warnedMissingCredentialAgentIds.delete(nativeAgentId);
-          }
+          const response = await postTo(target, event, delivery.token, () =>
+            deliveryStillAuthorized(nativeAgentId, delivery.token),
+          );
           if (
             nativeAgentId &&
             (response.ignored === "pending_binding" ||
@@ -1339,79 +1790,94 @@ const plugin = {
           }
         })
         .catch((error: unknown) => {
+          if (error instanceof DeliveryCancelled) return;
+          deliveryFailures += 1;
           api.logger.warn(
-            `Kirara bridge delivery failed: ${
-              error instanceof Error ? error.message : String(error)
-            }`,
+            `Kirara bridge delivery failed: ${errorCategory(error)} (failed deliveries since start: ${deliveryFailures})`,
           );
         });
       return deliveryQueue;
     };
 
+    const nextBridgeEventId = () => {
+      bridgeSequence += 1;
+      return `openclaw:${eventSourceId}:${bridgeSequence}`;
+    };
+
+    type EmitOptions = { observedAt?: string; preview?: Promise<string | undefined> };
+
+    // v1 envelope: no session, run, port or tool name fields.
     const emitStatic = (
-      hook: string,
+      hook: WireHook,
       context: HookContext,
-      data: Record<string, unknown>,
+      data: EventData,
       forcedClassroomAgentId?: string,
+      options: EmitOptions = {},
     ) => {
       const classroomAgentId =
         forcedClassroomAgentId ?? resolveClassroomAgentId(context);
       if (!classroomAgentId) return;
-      bridgeSequence += 1;
       if (context.sessionKey) {
-        sessionClassroomAgentMap.set(context.sessionKey, classroomAgentId);
+        rememberBounded(
+          sessionClassroomAgentMap,
+          context.sessionKey,
+          classroomAgentId,
+          MAX_SESSION_ROUTES,
+        );
       }
+      // Static mode has no per-Agent consent check, so it never sends previews.
       return enqueue({
         bridgeVersion: 1,
         kind: "openclaw.hook",
-        bridgeEventId: `openclaw:${eventSourceId}:${bridgeSequence}`,
+        bridgeEventId: nextBridgeEventId(),
         hook,
         classroomAgentId,
-        observedAt: new Date().toISOString(),
+        observedAt: options.observedAt ?? new Date().toISOString(),
         ...(context.agentId ? { nativeAgentId: context.agentId } : {}),
-        ...contextFields(context),
-        data,
+        data: allowedData(hook, { ...data, messageContent: undefined }),
       });
     };
 
+    // v2 envelope: identity fields for binding resolution plus allowed data.
     const emitServerResolved = (
-      hook: string,
+      hook: WireHook,
       context: HookContext,
-      data: Record<string, unknown>,
+      data: EventData,
       forcedNativeAgentId?: string,
+      options: EmitOptions = {},
     ) => {
       const nativeAgentId = resolveNativeAgentId(
         context,
         forcedNativeAgentId,
       );
       if (!nativeAgentId) return;
-      bridgeSequence += 1;
       return enqueue(
         {
           bridgeVersion: 2,
           kind: "openclaw.hook",
-          bridgeEventId: `openclaw:${eventSourceId}:${bridgeSequence}`,
-          provider: "openclaw",
+          bridgeEventId: nextBridgeEventId(),
+          provider: PROVIDER,
           nativeAgentId,
           adapterVersion: BRIDGE_ADAPTER_VERSION,
           hook,
-          observedAt: new Date().toISOString(),
-          ...contextFields(context),
-          data,
+          observedAt: options.observedAt ?? new Date().toISOString(),
+          data: allowedData(hook, data),
         },
         nativeAgentId,
+        hook === "agent_end" ? options.preview : undefined,
       );
     };
 
     const emit = (
-      hook: string,
+      hook: WireHook,
       context: HookContext,
-      data: Record<string, unknown>,
+      data: EventData,
       forcedIdentity?: string,
+      options?: EmitOptions,
     ) =>
       identityMode === "server"
-        ? emitServerResolved(hook, context, data, forcedIdentity)
-        : emitStatic(hook, context, data, forcedIdentity);
+        ? emitServerResolved(hook, context, data, forcedIdentity, options)
+        : emitStatic(hook, context, data, forcedIdentity, options);
 
     const configuredClassroomAgents = () =>
       [...new Set([defaultAgentId, ...Object.values(agentMap)].filter(Boolean))];
@@ -1428,12 +1894,124 @@ const plugin = {
         ]),
       ];
 
+    // Run lifecycle from metadata-only hooks. A run starts with its first
+    // model call or tool call; duplicate starts of the same run are merged
+    // here, keyed by Agent and run ID in memory only. A run is treated as
+    // finished after RUN_SETTLE_MS (longer after a failed model call) with no
+    // model call or tool in progress
+    // after a model call ended, or at agent_end when previews are enabled.
+    type RunState = {
+      key: string;
+      context: HookContext;
+      started: boolean;
+      modelCalls: number;
+      tools: number;
+      failed: boolean;
+      touchedAt: number;
+      timer?: ReturnType<typeof setTimeout>;
+    };
+    const runs = new Map<string, RunState>();
+    const runKey = (context: HookContext, runId: string) =>
+      `${nativeAgentFor(context) ?? ""}\u0000${runId}`;
+    const dropRun = (run: RunState) => {
+      if (run.timer) clearTimeout(run.timer);
+      runs.delete(run.key);
+    };
+    const trackRun = (context: HookContext): RunState | undefined => {
+      if (!context.runId) return undefined;
+      const now = Date.now();
+      for (const run of runs.values()) {
+        if (now - run.touchedAt > RUN_TTL_MS) dropRun(run);
+      }
+      const key = runKey(context, context.runId);
+      let run = runs.get(key);
+      if (!run) {
+        run = {
+          key,
+          context: {
+            ...(context.agentId ? { agentId: context.agentId } : {}),
+            ...(context.sessionKey ? { sessionKey: context.sessionKey } : {}),
+            runId: context.runId,
+          },
+          started: false,
+          modelCalls: 0,
+          tools: 0,
+          failed: false,
+          touchedAt: now,
+        };
+        runs.set(key, run);
+        while (runs.size > MAX_TRACKED_RUNS) {
+          const oldest = runs.values().next();
+          if (oldest.done) break;
+          dropRun(oldest.value);
+        }
+      }
+      run.touchedAt = now;
+      if (run.timer) {
+        clearTimeout(run.timer);
+        run.timer = undefined;
+      }
+      return run;
+    };
+    const existingRun = (context: HookContext): RunState | undefined =>
+      context.runId ? runs.get(runKey(context, context.runId)) : undefined;
+    const startRun = (run: RunState) => {
+      if (run.started) return;
+      run.started = true;
+      void emit("before_agent_run", run.context, {});
+    };
+    const settleRun = (run: RunState) => {
+      if (!run.started || run.modelCalls > 0 || run.tools > 0) return;
+      if (run.timer) clearTimeout(run.timer);
+      run.timer = setTimeout(() => {
+        if (runs.get(run.key) !== run) return;
+        dropRun(run);
+        void emit("agent_end", run.context, {
+          success: !run.failed,
+          ...(run.failed ? { error: "agent_failed" as const } : {}),
+        });
+      }, run.failed ? RUN_SETTLE_AFTER_ERROR_MS : RUN_SETTLE_MS);
+      run.timer.unref?.();
+    };
+
+    // Runs only when previews are on: checks consent first, and only then
+    // reads the final assistant text of this run. The message array stays in
+    // this call; only the screened, shortened string is passed on.
+    const previewFor = async (
+      messages: unknown,
+      context: HookContext,
+      observedAt: string,
+    ): Promise<string | undefined> => {
+      if (!shareAssistantMessages || identityMode !== "server" || !endpoints) {
+        return undefined;
+      }
+      const nativeAgentId = nativeAgentFor(context);
+      if (!nativeAgentId) return undefined;
+      const key = credentialKey(nativeAgentId);
+      const token = credentials.get(key);
+      const instanceId = credentialRuntimeInstanceIds.get(key);
+      if (!token || !instanceId) return undefined;
+      const allowed = await canPreview(
+        {
+          bridgeVersion: 2,
+          provider: PROVIDER,
+          nativeAgentId,
+          runtimeInstanceId: instanceId,
+          observedAt,
+        },
+        token,
+      );
+      if (!allowed) return undefined;
+      return replyPreview(messages);
+    };
+
     api.registerCli(
       ({ program, config: openClawConfig }) => {
         const kirara = program
           .command("kirara")
           .description("Kirara enrollment commands");
 
+        // Read-only: never writes config and never restarts anything.
         kirara
           .command("status")
           .description(
@@ -1442,17 +2020,13 @@ const plugin = {
           .option("--json", "Print machine-readable redacted JSON")
           .action((options) => {
             const currentEntry =
-              openClawConfig.plugins?.entries?.["kirara"];
+              openClawConfig.plugins?.entries?.[PLUGIN_ID];
             const currentConfig = {
               ...(currentEntry?.config ?? {}),
             } as BridgeConfig;
-            const configuredAgentIds = (
-              Array.isArray(openClawConfig.agents?.list)
-                ? openClawConfig.agents.list
-                : []
-            )
-              .map((agent) => agent.id?.trim())
-              .filter((agentId): agentId is string => Boolean(agentId));
+            const configuredAgentIds = configuredAgentList(openClawConfig).map(
+              (agent) => agent.id,
+            );
             printCredentialStatus(
               credentialStatusSnapshot(
                 currentConfig,
@@ -1461,6 +2035,7 @@ const plugin = {
                   currentConfig,
                   pluginEntry(openClawConfig, LEGACY_PLUGIN_ID),
                 ).summary,
+                conversationAccessGranted(openClawConfig),
               ),
               options.json === true,
             );
@@ -1469,9 +2044,9 @@ const plugin = {
         kirara
           .command("migrate")
           .description(
-            `Carry over the pairing of the old ${LEGACY_PLUGIN_ID} plugin without a new pairing code`,
+            `Import the pairing of the old ${LEGACY_PLUGIN_ID} plugin or a beta.2 single credential without a new pairing code`,
           )
-          .option("--dry-run", "Only report what would be carried over")
+          .option("--dry-run", "Only show a redacted summary of what would change")
           .option("--force", "Run again after an earlier migration (never replaces a pairing)")
           .option("--json", "Print machine-readable redacted JSON")
           .action(async (options) => {
@@ -1479,36 +2054,50 @@ const plugin = {
               ...(openClawConfig.plugins?.entries?.[PLUGIN_ID]?.config ?? {}),
             } as BridgeConfig;
             const dryRun = options.dryRun === true;
-            const { summary, changed } = dryRun
-              ? {
-                  summary: legacyMigrationPlan(
-                    currentConfig,
-                    pluginEntry(openClawConfig, LEGACY_PLUGIN_ID),
-                    options.force === true,
-                  ).summary,
-                  changed: false,
-                }
-              : await persistLegacyMigration({
-                  restart: true,
-                  force: options.force === true,
-                });
+            const force = options.force === true;
+            const singleCredentialPending = isScopedToken(currentConfig.token?.trim());
+            let summary = legacyMigrationPlan(
+              currentConfig,
+              pluginEntry(openClawConfig, LEGACY_PLUGIN_ID),
+              force,
+            ).summary;
+            let changed = false;
+            let singleCredential: "none" | "pending" | "migrated" | "unmapped" =
+              singleCredentialPending ? "pending" : "none";
+            if (!dryRun) {
+              const imported = await persistLegacyMigration({ force });
+              summary = imported.summary;
+              changed = imported.changed;
+              if (legacyScopedToken) {
+                const mapped = await migrateLegacyScopedCredential();
+                singleCredential = mapped ? "migrated" : "unmapped";
+                changed ||= mapped;
+              }
+            }
             const next = changed
               ? `Run: ${GATEWAY_APPLY_COMMAND}`
               : summary.migration === "available"
-                ? "Run without --dry-run to carry over the old pairing."
-                : summary.migration === "skipped_new_paired"
-                  ? "This plugin already has its own pairing; the old one was left unused."
-                  : summary.migration === "skipped"
-                    ? "The old pairing was set aside earlier; use --force to import it."
-                  : summary.migration === "migrated"
-                    ? "Already carried over earlier; nothing changed."
-                    : "No usable old pairing found; pair with a new code if needed.";
+                ? "Run without --dry-run to import the old pairing."
+                : singleCredential === "pending"
+                  ? "Run without --dry-run to map the beta.2 credential to its Agent."
+                  : singleCredential === "unmapped"
+                    ? "The beta.2 credential did not match a configured Agent; it was kept unused. Pair with a new code instead."
+                    : summary.migration === "skipped_new_paired"
+                      ? "This plugin already has its own pairing; the old one was left unused."
+                      : summary.migration === "skipped"
+                        ? "The old pairing was set aside earlier; use --force to import it."
+                        : summary.migration === "migrated"
+                          ? "Already imported earlier; nothing changed."
+                          : "No usable old pairing found; pair with a new code if needed.";
             const result = {
               ok: true,
               dryRun,
               legacyPlugin: summary,
+              singleCredential,
               configuration: changed ? "written" : "unchanged",
-              ...(changed ? { gatewayActivation: "restart_required" } : {}),
+              ...(changed
+                ? { gatewayActivation: "restart_required", restart: RESTART_NOTICE }
+                : {}),
               next,
               ...(summary.enabled ? { warning: LEGACY_PLUGIN_WARNING } : {}),
               secretsRedacted: true,
@@ -1526,10 +2115,31 @@ const plugin = {
               `Migration: ${dryRun && summary.migration === "available" ? "available (dry run)" : summary.migration}` +
                 (summary.agents.length ? ` (Agents: ${summary.agents.join(", ")})` : ""),
             );
+            if (summary.changes) {
+              writeCliLine(
+                `${dryRun ? "Would add" : "Added"}: ${summary.changes.credentialsAdded} credential(s)` +
+                  (summary.changes.settingsAdded.length
+                    ? `; settings: ${summary.changes.settingsAdded.join(", ")}`
+                    : ""),
+              );
+              if (summary.changes.settingsKept.length) {
+                writeCliLine(
+                  `Kept as configured (not overwritten): ${summary.changes.settingsKept.join(", ")}`,
+                );
+              }
+              writeCliLine(`Old plugin entry: unchanged`);
+            }
+            if (singleCredential !== "none") {
+              writeCliLine(`beta.2 single credential: ${singleCredential}`);
+            }
             for (const rewrite of summary.endpointRewrites) {
               writeCliLine(
                 `Endpoint host (${rewrite.field}): ${rewrite.from} -> ${rewrite.to}`,
               );
+            }
+            if (changed) {
+              writeCliLine(`Why restart: ${RESTART_NOTICE.reason}`);
+              writeCliLine(`Effect: ${RESTART_NOTICE.impact}`);
             }
             writeCliLine(next);
             if (summary.enabled) writeCliLine(`Warning: ${LEGACY_PLUGIN_WARNING}`);
@@ -1539,10 +2149,31 @@ const plugin = {
         kirara
           .command("apply")
           .description(
-            "Restart the Gateway, verify RPC readiness, and record a non-secret activation result",
+            "Restart the Gateway once, verify RPC readiness, and record a non-secret activation result",
           )
+          .option("--dry-run", "Only explain the restart; do not run it")
           .option("--json", "Print machine-readable redacted JSON")
           .action(async (options) => {
+            if (options.dryRun === true) {
+              const plan = {
+                ok: true,
+                dryRun: true,
+                restart: RESTART_NOTICE,
+                command: GATEWAY_RESTART_COMMAND,
+                secretsRedacted: true,
+              };
+              if (options.json === true) {
+                writeCliLine(JSON.stringify(plan, null, 2));
+                return;
+              }
+              writeCliLine(`Why restart: ${RESTART_NOTICE.reason}`);
+              writeCliLine(`Effect: ${RESTART_NOTICE.impact}`);
+              writeCliLine(`To restart now, run: ${GATEWAY_APPLY_COMMAND}`);
+              return;
+            }
+            if (options.json !== true) {
+              writeCliLine(`Restarting the Gateway once. ${RESTART_NOTICE.impact}`);
+            }
             const result = await runGatewayApply();
             if (options.json === true) {
               writeCliLine(JSON.stringify(result, null, 2));
@@ -1588,15 +2219,13 @@ const plugin = {
             if (!/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(nativeAgentId)) {
               throw new Error("OpenClaw Agent ID format is invalid");
             }
-            if (!endpointsValid) {
+            if (!endpoints) {
               throw new Error(
-                "Kirara endpoint must be HTTPS (HTTP only for localhost) without user info",
+                `Kirara endpoint rejected: ${ENDPOINT_PROBLEM_TEXT[endpointProblem ?? "invalid_url"]}`,
               );
             }
-            const configuredAgents = Array.isArray(openClawConfig.agents?.list)
-              ? openClawConfig.agents.list
-              : [];
-            const configuredAgent = configuredAgents.find(
+            const site = endpoints;
+            const configuredAgent = configuredAgentList(openClawConfig).find(
               (agent) => agent.id === nativeAgentId,
             );
             if (!configuredAgent) {
@@ -1634,12 +2263,14 @@ const plugin = {
               ...(color ? { color } : {}),
               ...(capabilities?.length ? { capabilities } : {}),
             };
-            await ensureLegacyMigrated();
-            await migrateLegacyScopedCredential();
             const instanceId =
               credentialRuntimeInstanceIds.get(credentialKey(nativeAgentId)) ??
               (await getRuntimeInstanceId());
-            const response = await postTo(pairingEndpoint, {
+            // Say where the pairing goes and which fields it carries before sending.
+            process.stderr.write(
+              `Pairing with ${site.origin}: sends the one-time code, provider, Agent ID, runtime instance ID, plugin version and profile draft (${Object.keys(profileDraft).join(", ")}).\n`,
+            );
+            const response = await postTo(site.pairing, {
               schemaVersion: 1,
               pairingCode,
               discovery: {
@@ -1679,8 +2310,8 @@ const plugin = {
                 "Kirara pairing response identity did not match the requested Agent",
               );
             }
-            await persistCredential(nativeAgentId, issuedToken, instanceId, {
-              restart: true,
+            await persistCredential(nativeAgentId, issuedToken, instanceId, site.origin, {
+              reason: "Kirara runtime credential updated",
             });
             writeCliLine(
               JSON.stringify(
@@ -1690,13 +2321,15 @@ const plugin = {
                   status: pairing.status,
                   provider: pairing.provider,
                   nativeAgentId: pairing.nativeAgentId,
+                  site: site.origin,
                   credentialStored: true,
                   configuration: "written",
                   gatewayActivation: "restart_required",
+                  restart: RESTART_NOTICE,
                   applyCommand: GATEWAY_APPLY_COMMAND,
                   fallbackRestartCommand: GATEWAY_RESTART_COMMAND,
                   next:
-                    "Run the apply command, then return to Kirara and confirm the Agent profile.",
+                    "Run the apply command when convenient, then return to Kirara and confirm the Agent profile.",
                   secretsRedacted: true,
                 },
                 null,
@@ -1716,8 +2349,6 @@ const plugin = {
             if (!/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(nativeAgentId)) {
               throw new Error("OpenClaw Agent ID format is invalid");
             }
-            await ensureLegacyMigrated();
-            await migrateLegacyScopedCredential();
             const key = credentialKey(nativeAgentId);
             let credentialRemoved = false;
             const nextGatewayActivation = {
@@ -1728,13 +2359,13 @@ const plugin = {
             currentGatewayActivation = nextGatewayActivation.state;
             await api.runtime.config.mutateConfigFile({
               afterWrite: {
-                mode: "restart",
+                mode: "none",
                 reason: "Kirara runtime credential removed",
               },
               mutate: (draft) => {
                 const entries = draft.plugins?.entries;
                 if (!entries) return;
-                const currentEntry = entries["kirara"];
+                const currentEntry = entries[PLUGIN_ID];
                 if (!currentEntry?.config) return;
                 const currentConfig = {
                   ...currentEntry.config,
@@ -1748,6 +2379,8 @@ const plugin = {
                   ...currentConfig.credentialRuntimeInstanceIds,
                 };
                 delete nextRuntimeInstanceIds[key];
+                const nextOrigins = { ...currentConfig.credentialOrigins };
+                delete nextOrigins[key];
                 // After a local unpair only --force may import the old pairing.
                 const legacyMigration =
                   currentConfig.legacyMigration ??
@@ -1759,13 +2392,16 @@ const plugin = {
                         agents: 0,
                       }
                     : undefined);
-                entries["kirara"] = {
+                entries[PLUGIN_ID] = {
                   ...currentEntry,
                   config: {
                     ...currentConfig,
                     ...(legacyMigration ? { legacyMigration } : {}),
                     credentials: nextCredentials,
                     credentialRuntimeInstanceIds: nextRuntimeInstanceIds,
+                    ...(currentConfig.credentialOrigins
+                      ? { credentialOrigins: nextOrigins }
+                      : {}),
                     gatewayActivation: nextGatewayActivation,
                   },
                 };
@@ -1773,6 +2409,7 @@ const plugin = {
             });
             credentials.delete(key);
             credentialRuntimeInstanceIds.delete(key);
+            credentialOrigins.delete(key);
             writeCliLine(
               JSON.stringify(
                 {
@@ -1782,10 +2419,11 @@ const plugin = {
                   credentialRemoved,
                   configuration: "written",
                   gatewayActivation: "restart_required",
+                  restart: RESTART_NOTICE,
                   applyCommand: GATEWAY_APPLY_COMMAND,
                   fallbackRestartCommand: GATEWAY_RESTART_COMMAND,
                   next:
-                    "Run the apply command, then archive or delete the Agent in Kirara separately if desired.",
+                    "Run the apply command when convenient. This removes only the local credential; to revoke the Agent on Kirara, archive or delete it on the website.",
                   secretsRedacted: true,
                 },
                 null,
@@ -1797,90 +2435,132 @@ const plugin = {
       { commands: ["kirara"] },
     );
 
-    api.on("gateway_start", async (event) => {
-      await ensureLegacyMigrated();
+    api.on("gateway_start", async () => {
+      accepting = true;
       if (legacyPluginEnabled) api.logger.warn(LEGACY_PLUGIN_WARNING);
-      if (identityMode === "server") {
-        await migrateLegacyScopedCredential();
+      if (startupLegacyPlan.state === "available") api.logger.info(LEGACY_IMPORT_HINT);
+      if (legacyScopedToken && identityMode === "server") {
+        api.logger.warn(
+          "Kirara has a beta.2 single credential that is not mapped to an Agent yet. Run: openclaw kirara migrate",
+        );
       }
-      await markGatewayApplied();
+      if (previewOptIn && !previewHostAccess) {
+        api.logger.info(
+          "Kirara reply previews are on locally, but plugins.entries.kirara.hooks.allowConversationAccess is not true; only status events are sent.",
+        );
+      }
+      try {
+        await recordGatewayStart();
+      } catch {
+        api.logger.warn("Kirara could not record the Gateway activation state.");
+      }
       const identities =
         identityMode === "server"
           ? configuredNativeAgents()
           : configuredClassroomAgents();
       for (const identity of identities) {
-        await emit("gateway_start", {}, { port: event.port }, identity);
+        await emit("gateway_start", {}, {}, identity);
       }
     });
 
-    // OpenClaw 2026.3.x calls this hook before_agent_start. The bridge keeps
-    // the provider-neutral v1 wire name before_agent_run for compatibility
-    // with the server adapter and newer Gateway releases.
-    api.on("before_agent_start", (_event, context) => {
-      // The prompt may contain router instructions, role descriptions, and
-      // system text. Raw channel messages arrive through a dedicated
-      // message_received bridge event instead of being inferred from prompt.
-      void emit("before_agent_run", context, {});
+    api.on("model_call_started", (event, ctx) => {
+      const run = trackRun(
+        routed(ctx, { runId: event.runId, sessionKey: event.sessionKey }),
+      );
+      if (!run) return;
+      run.modelCalls += 1;
+      startRun(run);
     });
 
-    api.on("before_tool_call", (event, context) => {
-      void emit("before_tool_call", context, {
-        toolName: event.toolName,
-        ...(event.toolCallId ? { toolCallId: event.toolCallId } : {}),
+    api.on("model_call_ended", (event, ctx) => {
+      const run = existingRun(
+        routed(ctx, { runId: event.runId, sessionKey: event.sessionKey }),
+      );
+      if (!run) return;
+      run.modelCalls = Math.max(0, run.modelCalls - 1);
+      run.failed = event.outcome === "error";
+      run.touchedAt = Date.now();
+      settleRun(run);
+    });
+
+    api.on("before_tool_call", (event, ctx) => {
+      const context = routed(ctx, { runId: event.runId ?? ctx.runId });
+      const run = trackRun(context);
+      if (run) {
+        run.tools += 1;
+        startRun(run);
+      }
+      void emit("before_tool_call", run?.context ?? context, {
+        toolCategory: toolCategory(event.toolName),
       });
     });
 
-    api.on("after_tool_call", (event, context) => {
-      void emit("after_tool_call", context, {
-        toolName: event.toolName,
-        ...(event.toolCallId ? { toolCallId: event.toolCallId } : {}),
-        ...(event.error ? { error: "tool_failed" } : {}),
-        ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+    api.on("after_tool_call", (event, ctx) => {
+      const context = routed(ctx, { runId: event.runId ?? ctx.runId });
+      const run = existingRun(context);
+      void emit("after_tool_call", run?.context ?? context, {
+        toolCategory: toolCategory(event.toolName),
+        ...(event.error ? { error: "tool_failed" as const } : {}),
       });
+      if (run) {
+        run.tools = Math.max(0, run.tools - 1);
+        run.touchedAt = Date.now();
+        settleRun(run);
+      }
     });
 
-    api.on("agent_end", (event, context) => {
-      const messageContent = event.success && shareAssistantMessages
-        ? finalAssistantMessage(event.messages)
-        : undefined;
-      void emit("agent_end", context, {
-        success: event.success,
-        ...(messageContent ? { messageContent } : {}),
-        ...(event.error ? { error: "agent_failed" } : {}),
-        ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+    // Registered only after the local opt-in, so new installs never ask the
+    // host for conversation content. The host still blocks it unless the
+    // operator also sets plugins.entries.kirara.hooks.allowConversationAccess.
+    if (previewOptIn) {
+      api.on("agent_end", async (event, ctx) => {
+        const context = routed(ctx, { runId: event.runId ?? ctx.runId });
+        const run = existingRun(context);
+        if (run) dropRun(run);
+        const success = event.success === true;
+        const observedAt = new Date().toISOString();
+        const preview = success
+          ? previewFor(event.messages, run?.context ?? context, observedAt)
+          : undefined;
+        void emit(
+          "agent_end",
+          run?.context ?? context,
+          { success, ...(success ? {} : { error: "agent_failed" as const }) },
+          undefined,
+          { observedAt, ...(preview ? { preview } : {}) },
+        );
+        await preview;
       });
-    });
+    }
 
-    api.on("message_sending", (_event, context) => {
-      // OpenClaw 2026.3.x message hooks normally omit agentId/sessionKey.
-      // Skipping an unresolvable hook prevents one Agent's delivery state
-      // from being assigned to the configured default Agent.
+    api.on("message_sending", (_event, ctx) => {
+      // Message hooks may omit agentId. Skipping an unresolvable hook keeps
+      // one Agent's delivery state from being assigned to another Agent.
+      const context = routed(ctx);
       if (!hasRoutableAgentIdentity(context)) return;
       void emit("message_sending", context, {});
     });
 
-    api.on("message_sent", (event, context) => {
+    api.on("message_sent", (event, ctx) => {
+      const context = routed(ctx, { sessionKey: event.sessionKey });
       if (!hasRoutableAgentIdentity(context)) return;
       void emit("message_sent", context, {
-        success: event.success,
-        ...(event.error ? { error: "message_failed" } : {}),
+        success: event.success === true,
+        ...(event.success === true ? {} : { error: "message_failed" as const }),
       });
     });
 
-    api.on("gateway_stop", async (event) => {
+    api.on("gateway_stop", async () => {
+      for (const run of [...runs.values()]) dropRun(run);
       const identities =
         identityMode === "server"
           ? configuredNativeAgents()
           : configuredClassroomAgents();
       for (const identity of identities) {
-        await emit(
-          "gateway_stop",
-          {},
-          { ...(event.reason ? { reason: event.reason } : {}) },
-          identity,
-        );
+        await emit("gateway_stop", {}, {}, identity);
       }
       await deliveryQueue;
+      accepting = false;
     });
   },
 };

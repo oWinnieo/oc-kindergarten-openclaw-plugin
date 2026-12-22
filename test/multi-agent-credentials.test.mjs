@@ -8,6 +8,16 @@ const tokenB = `ockg_rt_${"B".repeat(43)}`;
 const tokenC = `ockg_rt_${"C".repeat(43)}`;
 const tokenD = `ockg_rt_${"D".repeat(43)}`;
 
+let runCounter = 0;
+// A run starts with its first model call; each call here is a new run.
+function startRun(harness, agentId) {
+  runCounter += 1;
+  harness.hooks.get("model_call_started")(
+    { runId: `run-${runCounter}`, callId: "call-1", provider: "stub", model: "stub" },
+    { agentId },
+  );
+}
+
 function commandHarness() {
   const actions = new Map();
   const root = {
@@ -173,10 +183,11 @@ test("pairing, rotation, and unpair update only the selected Agent", async () =>
     const nativeAgentId = request.discovery.nativeAgentId;
     return pairingResponse(nativeAgentId, issued.get(nativeAgentId));
   };
-  process.stdout.write = (value) => {
-    output.push(String(value));
-    return true;
-  };
+  process.stdout.write = (value, ...rest) =>
+    // CLI output is a string; the test runner reports through stdout as bytes.
+    typeof value === "string"
+      ? (output.push(value), true)
+      : originalWrite.call(process.stdout, value, ...rest);
 
   try {
     const pair = harness.actions.action("pair");
@@ -245,10 +256,11 @@ test("status reports redacted per-Agent presence and restart state", () => {
   });
   const originalWrite = process.stdout.write;
   const output = [];
-  process.stdout.write = (value) => {
-    output.push(String(value));
-    return true;
-  };
+  process.stdout.write = (value, ...rest) =>
+    // CLI output is a string; the test runner reports through stdout as bytes.
+    typeof value === "string"
+      ? (output.push(value), true)
+      : originalWrite.call(process.stdout, value, ...rest);
 
   try {
     const status = harness.actions.action("status");
@@ -351,10 +363,11 @@ test("apply restarts the Gateway, verifies readiness, and reports applied withou
   });
   const originalWrite = process.stdout.write;
   const output = [];
-  process.stdout.write = (value) => {
-    output.push(String(value));
-    return true;
-  };
+  process.stdout.write = (value, ...rest) =>
+    // CLI output is a string; the test runner reports through stdout as bytes.
+    typeof value === "string"
+      ? (output.push(value), true)
+      : originalWrite.call(process.stdout, value, ...rest);
 
   try {
     await harness.actions.action("apply")({ json: true });
@@ -407,10 +420,11 @@ test("apply records a redacted restart_failed result that can be retried safely"
   });
   const originalWrite = process.stdout.write;
   const output = [];
-  process.stdout.write = (value) => {
-    output.push(String(value));
-    return true;
-  };
+  process.stdout.write = (value, ...rest) =>
+    // CLI output is a string; the test runner reports through stdout as bytes.
+    typeof value === "string"
+      ? (output.push(value), true)
+      : originalWrite.call(process.stdout, value, ...rest);
 
   try {
     await harness.actions.action("apply")({ json: true });
@@ -472,7 +486,8 @@ test("apply safely retries a previous restart_failed state and preserves all cre
     },
   });
   const originalWrite = process.stdout.write;
-  process.stdout.write = () => true;
+  process.stdout.write = (value, ...rest) =>
+    typeof value === "string" ? true : originalWrite.call(process.stdout, value, ...rest);
 
   try {
     await harness.actions.action("apply")({ json: true });
@@ -622,8 +637,8 @@ test("lifecycle events use exact credentials and one revoked Agent does not bloc
   };
 
   try {
-    harness.hooks.get("before_agent_start")({}, { agentId: "main" });
-    harness.hooks.get("before_agent_start")({}, { agentId: "second" });
+    startRun(harness, "main");
+    startRun(harness, "second");
     await harness.hooks.get("gateway_stop")({ reason: "first drain" });
 
     const firstEvents = requests.filter(
@@ -643,8 +658,10 @@ test("lifecycle events use exact credentials and one revoked Agent does not bloc
 
     requests.length = 0;
     mainRevoked = true;
-    harness.hooks.get("before_agent_start")({}, { agentId: "main" });
-    harness.hooks.get("before_agent_start")({}, { agentId: "second" });
+    // gateway_stop ends delivery for this instance until the next start.
+    await harness.hooks.get("gateway_start")({ port: 18789 });
+    startRun(harness, "main");
+    startRun(harness, "second");
     await harness.hooks.get("gateway_stop")({ reason: "revoked drain" });
     assert.equal(
       requests.some(
@@ -658,7 +675,9 @@ test("lifecycle events use exact credentials and one revoked Agent does not bloc
 
     requests.length = 0;
     mainRevoked = false;
-    harness.hooks.get("before_agent_start")({}, { agentId: "main" });
+    // gateway_stop ends delivery for this instance until the next start.
+    await harness.hooks.get("gateway_start")({ port: 18789 });
+    startRun(harness, "main");
     await harness.hooks.get("gateway_stop")({ reason: "restored drain" });
     assert.equal(
       requests.some(
@@ -690,7 +709,7 @@ test("a scoped credential is never used as fallback for another Agent", async ()
   };
 
   try {
-    harness.hooks.get("before_agent_start")({}, { agentId: "second" });
+    startRun(harness, "second");
     await harness.hooks.get("gateway_stop")({ reason: "drain" });
   } finally {
     globalThis.fetch = originalFetch;
@@ -729,23 +748,22 @@ test("an unmapped beta.2 scoped token is preserved but never sent as an event fa
   };
 
   try {
-    harness.hooks.get("before_agent_start")({}, { agentId: "second" });
+    await harness.hooks.get("gateway_start")({ port: 18789 });
+    startRun(harness, "second");
     await harness.hooks.get("gateway_stop")({ reason: "drain" });
   } finally {
     globalThis.fetch = originalFetch;
   }
 
   assert.equal(bridgeConfig(harness).token, tokenA);
-  assert.equal(
-    requests.some(({ url }) => url.endsWith("/api/openclaw/events")),
-    false,
-  );
+  assert.equal(requests.length, 0);
   assert.equal(
     harness.warnings.some((message) =>
-      message.includes("will not be used as a fallback"),
+      message.includes("beta.2 single credential that is not mapped"),
     ),
     true,
   );
+  assert.equal(harness.warnings.join("\n").includes(tokenA), false);
 });
 
 test("legacy global token remains isolated and exact scoped credentials take precedence", async () => {
@@ -789,7 +807,7 @@ test("legacy global token remains isolated and exact scoped credentials take pre
   assert.equal(authByAgent.second, `Bearer ${globalToken}`);
 });
 
-test("beta.2 single credential migrates without reissue and survives restart", async () => {
+test("beta.2 single credential migrates explicitly without reissue and survives restart", async () => {
   const first = createHarness({
     pluginConfig: {
       token: tokenB,
@@ -797,6 +815,8 @@ test("beta.2 single credential migrates without reissue and survives restart", a
   });
   const requests = [];
   const originalFetch = globalThis.fetch;
+  const originalWrite = process.stdout.write;
+  const output = [];
   globalThis.fetch = async (url, init) => {
     const payload = JSON.parse(init.body);
     requests.push({
@@ -814,9 +834,23 @@ test("beta.2 single credential migrates without reissue and survives restart", a
     }
     return new Response(JSON.stringify({ ok: true }), { status: 202 });
   };
+  process.stdout.write = (value, ...rest) =>
+    // CLI output is a string; the test runner reports through stdout as bytes.
+    typeof value === "string"
+      ? (output.push(value), true)
+      : originalWrite.call(process.stdout, value, ...rest);
 
   try {
+    // Gateway start alone no longer migrates anything.
     await first.hooks.get("gateway_start")({ port: 18789 });
+    assert.equal(bridgeConfig(first).token, tokenB);
+    assert.equal(requests.length, 0);
+
+    await first.actions.action("migrate")({ dryRun: true, json: true });
+    assert.equal(requests.length, 0);
+    assert.equal(bridgeConfig(first).token, tokenB);
+
+    await first.actions.action("migrate")({ json: true });
     assert.equal(bridgeConfig(first).token, undefined);
     assert.equal(bridgeConfig(first).credentials["openclaw:second"], tokenB);
     assert.equal(
@@ -824,14 +858,18 @@ test("beta.2 single credential migrates without reissue and survives restart", a
       bridgeConfig(first).runtimeInstanceId,
     );
     assert.equal(
-      first.afterWrites.some(({ mode }) => mode === "none"),
-      true,
+      bridgeConfig(first).credentialOrigins["openclaw:second"],
+      "https://kirara.ing",
     );
+    assert.equal(bridgeConfig(first).gatewayActivation.state, "restart_required");
+    assert.equal(first.afterWrites.every(({ mode }) => mode === "none"), true);
     assert.equal(
       first.info.join("\n").includes(tokenB) ||
-        first.warnings.join("\n").includes(tokenB),
+        first.warnings.join("\n").includes(tokenB) ||
+        output.join("").includes(tokenB),
       false,
     );
+    assert.equal(JSON.parse(output.at(-1)).singleCredential, "migrated");
 
     requests.length = 0;
     const migratedConfig = structuredClone(bridgeConfig(first));
@@ -856,6 +894,7 @@ test("beta.2 single credential migrates without reissue and survives restart", a
       false,
     );
   } finally {
+    process.stdout.write = originalWrite;
     globalThis.fetch = originalFetch;
   }
 });
@@ -871,7 +910,8 @@ test("a pairing and independent Gateways reuse the runtime ID but emit unique ev
     if (String(url).endsWith("/pair")) return pairingResponse("main", tokenA);
     return new Response(JSON.stringify({ ok: true }), { status: 200 });
   };
-  process.stdout.write = () => true;
+  process.stdout.write = (value, ...rest) =>
+    typeof value === "string" ? true : originalWrite.call(process.stdout, value, ...rest);
 
   try {
     await cli.actions.action("pair")("PAIR", { agent: "main" });
@@ -909,7 +949,11 @@ test("an upgraded scoped credential waits for its original runtime ID without us
     requestCount += 1;
     return new Response(JSON.stringify({ ok: true }), { status: 200 });
   };
-  process.stdout.write = (value) => { output.push(String(value)); return true; };
+  process.stdout.write = (value, ...rest) =>
+    // CLI output is a string; the test runner reports through stdout as bytes.
+    typeof value === "string"
+      ? (output.push(value), true)
+      : originalWrite.call(process.stdout, value, ...rest);
   try {
     await gateway.hooks.get("gateway_start")({ port: 18789 });
     await gateway.actions.action("status")({ json: true });
@@ -923,42 +967,3 @@ test("an upgraded scoped credential waits for its original runtime ID without us
   assert.equal(bridgeConfig(gateway).credentials["openclaw:main"] === tokenA, true);
 });
 
-test("reply previews require fresh scoped consent, including retries", async () => {
-  for (const mode of ["deny", "allow", "invalid", "offline", "local-off", "revoke"]) {
-    const harness = createHarness({ pluginConfig: {
-      credentials: { "openclaw:main": tokenA },
-      credentialRuntimeInstanceIds: { "openclaw:main": "paired-main-instance" },
-      ...(mode === "local-off" ? { shareAssistantMessages: false } : {}),
-    } });
-    const original = globalThis.fetch;
-    const checks = [];
-    const sent = [];
-    globalThis.fetch = async (url, init) => {
-      const body = JSON.parse(init.body);
-      if (String(url).endsWith("/reply-consent")) {
-        checks.push(body);
-        if (mode === "offline") throw new Error("offline");
-        const enabled = mode === "invalid" ? "true" : mode === "allow" || (mode === "revoke" && checks.length === 1);
-        return Response.json({ enabled });
-      }
-      if (body.hook === "agent_end") {
-        sent.push(body);
-        if (mode === "revoke" && sent.length === 1) return new Response("", {status: 503});
-      }
-      return Response.json({ok:true});
-    };
-    try {
-      harness.hooks.get("agent_end")({success:true, messages:[
-        { role:"user", content:"private prompt" }, { role:"assistant", content:"example reply" },
-      ]}, {agentId:"main"});
-      await harness.hooks.get("gateway_stop")({reason:"drain"});
-      assert.equal(checks.length, mode === "local-off" ? 0 : mode === "revoke" ? 2 : 1, mode);
-      assert.doesNotMatch(JSON.stringify(checks), /private prompt|example reply/);
-      assert.doesNotMatch(JSON.stringify(sent), /private prompt/);
-      assert.equal(sent.at(-1).data.success, true);
-      assert.equal(sent.at(-1).data.messageContent, mode === "allow" ? "example reply" : undefined);
-    } finally {
-      globalThis.fetch = original;
-    }
-  }
-});

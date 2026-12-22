@@ -92,10 +92,11 @@ test("pair exchanges the one-time code and persists the scoped credential", asyn
       { status: 200, headers: { "content-type": "application/json" } },
     );
   };
-  process.stdout.write = (value) => {
-    output.push(String(value));
-    return true;
-  };
+  process.stdout.write = (value, ...rest) =>
+    // CLI output is a string; the test runner reports through stdout as bytes.
+    typeof value === "string"
+      ? (output.push(value), true)
+      : originalWrite.call(process.stdout, value, ...rest);
 
   try {
     plugin.register({
@@ -173,7 +174,7 @@ test("pair exchanges the one-time code and persists the scoped credential", asyn
     "server",
   );
   assert.deepEqual(requestedRestart, {
-    mode: "restart",
+    mode: "none",
     reason: "Kirara runtime credential updated",
   });
   assert.equal(
@@ -189,5 +190,12 @@ test("pair exchanges the one-time code and persists the scoped credential", asyn
     ),
     true,
   );
-  assert.equal(hooks.has("agent_end"), true);
+  // Reply text is a local opt-in: no conversation hook by default.
+  assert.equal(hooks.has("agent_end"), false);
+  assert.equal(hooks.has("before_agent_start"), false);
+  assert.equal(hooks.has("model_call_started"), true);
+  assert.equal(
+    draft.plugins.entries["kirara"].config.credentialOrigins["openclaw:main"],
+    "https://kirara.ing",
+  );
 });
