@@ -23,6 +23,7 @@
     "build": "npm run clean && tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test",
+    "pack:release": "node ./scripts/pack-release.mjs",
     "verify": "npm run typecheck && npm run build && npm test && npm pack --dry-run"
   },
   "peerDependencies": {
