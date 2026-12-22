@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { gzipSync } from "node:zlib";
 import test, { mock } from "node:test";
 
 import plugin from "../dist/index.js";
@@ -542,9 +543,128 @@ test("with previews off the message text is never read", async () => {
   }
 });
 
+const responseLimit = 64 * 1024;
+
+function pairingHarness() {
+  return createHarness({ runtimeInstanceId: "rt-test" });
+}
+
+function requestPair(harness) {
+  return harness.actions.get("pair")("PAIR-CODE", { agent: M.nativeAgent });
+}
+
+test("oversized declared and unsuccessful responses are cancelled before the first read", async (t) => {
+  for (const [status, expected] of [[200, /64 KiB/], [401, /HTTP 401/]]) {
+    let pulls = 0;
+    let cancelled = false;
+    let signal;
+    const mockFetch = t.mock.method(globalThis, "fetch", async (_url, init) => {
+      signal = init.signal;
+      return new Response(new ReadableStream({
+        pull(controller) {
+          pulls++;
+          controller.close();
+        },
+        cancel() { cancelled = true; },
+      }, { highWaterMark: 0 }), {
+        status,
+        headers: { "content-length": String(responseLimit + 1) },
+      });
+    });
+    await assert.rejects(requestPair(pairingHarness()), expected);
+    assert.equal(mockFetch.mock.callCount(), 1);
+    assert.equal(pulls, 0);
+    assert.equal(cancelled, true);
+    assert.equal(signal.aborted, true);
+    mockFetch.mock.restore();
+  }
+});
+
+test("pairing stops at the first excess byte with missing or understated lengths", async (t) => {
+  for (const headers of [{}, { "content-length": "10" }]) {
+    let reads = 0;
+    let cancelled = false;
+    let signal;
+    const mockFetch = t.mock.method(globalThis, "fetch", async (_url, init) => {
+      signal = init.signal;
+      return new Response(new ReadableStream({
+        pull(controller) {
+          reads++;
+          if (reads === 1) controller.enqueue(new Uint8Array(responseLimit));
+          else if (reads === 2) controller.enqueue(Uint8Array.of(32));
+          else controller.close();
+        },
+        cancel() { cancelled = true; },
+      }, { highWaterMark: 0 }), { headers });
+    });
+    const harness = pairingHarness();
+    await assert.rejects(requestPair(harness), /64 KiB/);
+    assert.equal(mockFetch.mock.callCount(), 1);
+    assert.equal(reads, 2);
+    assert.equal(cancelled, true);
+    assert.equal(signal.aborted, true);
+    assert.equal(harness.draft.plugins.entries.kirara.config.credentials, undefined);
+    mockFetch.mock.restore();
+  }
+});
+
+test("event delivery accepts exactly 64 KiB, rejects one extra byte and keeps draining", async (t) => {
+  const json = JSON.stringify({ ignored: "pending_binding", label: "教室" });
+  const exact = Buffer.from(json + " ".repeat(responseLimit - Buffer.byteLength(json)));
+  const split = exact.indexOf("教") + 1;
+  let count = 0;
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    if (JSON.parse(init.body).hook !== "before_tool_call") return new Response(null, { status: 204 });
+    count++;
+    if (count === 2) return new Response(Buffer.concat([exact, Buffer.from(" ")]));
+    if (count === 3) return Response.json({ ok: true });
+    return new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(exact.subarray(0, split));
+        controller.enqueue(exact.subarray(split));
+        controller.close();
+      },
+    }), { headers: { "content-length": String(responseLimit) } });
+  });
+  const harness = slowHarness();
+  for (let n = 0; n < 3; n++) {
+    harness.hooks.get("before_tool_call")({ toolName: "exec", params: {} }, agentCtx());
+  }
+  await harness.hooks.get("gateway_stop")({});
+  assert.equal(count, 3);
+  assert.equal(harness.warnings.filter(line => line.includes("waiting for server binding")).length, 1);
+  assert.equal(harness.warnings.filter(line => line.includes("response_too_large")).length, 1);
+});
+
+test("discovery cannot migrate a credential on an oversized acknowledgement", async (t) => {
+  const harness = createHarness({ token: tokenA, runtimeInstanceId: "rt-test" },
+    { agents: { list: [{ id: M.nativeAgent }] } });
+  const fetchMock = t.mock.method(globalThis, "fetch", async () =>
+    new Response(JSON.stringify({ ok: true, padding: "a".repeat(responseLimit) })));
+  const originalWrite = process.stdout.write;
+  try {
+    process.stdout.write = (value, ...rest) =>
+      typeof value === "string" ? true : originalWrite.call(process.stdout, value, ...rest);
+    await harness.actions.get("migrate")({ json: true });
+  } finally {
+    process.stdout.write = originalWrite;
+  }
+  assert.equal(fetchMock.mock.callCount(), 1);
+  assert.match(String(fetchMock.mock.calls[0].arguments[0]), /agents\/discover$/);
+  const config = harness.draft.plugins.entries.kirara.config;
+  assert.ok(config.token === tokenA);
+  assert.equal(config.credentials, undefined);
+});
+
 test("previews check consent first and stay off on every failure", async () => {
   const modes = {
     denied: () => ({ body: JSON.stringify({ enabled: false }) }),
+    oversized: () => ({ body: JSON.stringify({ enabled: true, padding: "界".repeat(24000) }) }),
+    compressed: () => {
+      const body = gzipSync(JSON.stringify({ enabled: true, padding: "a".repeat(responseLimit) }));
+      assert.ok(body.length < responseLimit);
+      return { body, headers: { "content-encoding": "gzip", "content-length": String(body.length) } };
+    },
     stringTrue: () => ({ body: JSON.stringify({ enabled: "true" }) }),
     badJson: () => ({ body: "{not json" }),
     serverError: () => ({ status: 500, body: JSON.stringify({ enabled: true }) }),
@@ -903,6 +1023,19 @@ test("a site that answers after several seconds still receives the event once", 
     globalThis.fetch = originalFetch;
     mock.timers.reset();
   }
+});
+
+test("oversized Gateway start responses do not trigger immediate or delayed retries", async (t) => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(() => mock.timers.reset());
+  const fetchMock = t.mock.method(globalThis, "fetch", async () =>
+    new Response(new Uint8Array(responseLimit + 1)));
+  const harness = slowHarness();
+  void harness.hooks.get("gateway_start")({});
+  await advance(5_000);
+  await advance(180_000, 5_000);
+  assert.equal(fetchMock.mock.callCount(), 1);
+  assert.equal(harness.warnings.filter(line => line.includes("response_too_large")).length, 1);
 });
 
 test("an undelivered Gateway start is sent again later with the same event ID", async () => {
