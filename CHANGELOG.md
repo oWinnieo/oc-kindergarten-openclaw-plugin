@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0-beta.7 (2026-12-23)
+
+- Bound queued classroom updates to 128 events and a 128 KiB payload budget, including the active delivery and space for optional previews.
+- Coalesce repeated activity under pressure and drop stale work. Pause ordinary updates for 30 seconds after three consecutive transient delivery failures exhaust their retries.
+- Limit concurrent preview lookups and cancel queued work when a pairing changes. Leave notifications still use the independent Gateway stop deadline.
+- No changes to permissions, event fields or the minimum OpenClaw version.
+
 ## 0.6.0-beta.6 (2026-12-23)
 
 - Limit HTTP response bodies to 64 KiB and abort oversized responses, including streamed responses without a declared size.

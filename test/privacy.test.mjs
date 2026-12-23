@@ -984,7 +984,7 @@ function delayedFetch(respond) {
     const outcome = respond(body, calls);
     if (outcome.fail) throw new TypeError("fetch failed");
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => resolve(Response.json({ ok: true })), outcome.delayMs ?? 0);
+      const timer = setTimeout(() => resolve(Response.json({ ok: true }, { status: outcome.status ?? 200 })), outcome.delayMs ?? 0);
       init.signal?.addEventListener("abort", () => {
         clearTimeout(timer);
         reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
@@ -1006,6 +1006,275 @@ async function advance(totalMs, stepMs = 250) {
     for (let index = 0; index < 20; index += 1) await Promise.resolve();
   }
 }
+
+// Queue stress uses synthetic hooks and a local server or an isolated fetch double.
+const flushQueue = () => new Promise(resolve => setImmediate(resolve));
+const toolBurst = (h, count, id = M.nativeAgent) => {
+  const before = h.hooks.get("before_tool_call");
+  const after = h.hooks.get("after_tool_call");
+  const ctx = { agentId: id };
+  for (let i = 0; i < count; i++) {
+    (i % 2 ? after : before)({ toolName: "exec", params: {} }, ctx);
+  }
+};
+
+test("queue: a stalled HTTP receiver retains at most 128 events including in-flight", async t => {
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const site = await startDouble(entry => {
+    if (entry.json.hook !== "gateway_stop") {
+      started.resolve();
+      return gate.promise;
+    }
+  });
+  try {
+    const h = createHarness(siteConfig(site.origin));
+    h.hooks.get("message_sending")({}, agentCtx());
+    await started.promise;
+    const batches = global.gc ? 20 : 2;
+    const samples = [];
+    for (let i = 0; i < batches; i++) {
+      toolBurst(h, 10000);
+      await flushQueue();
+      if (global.gc) {
+        global.gc();
+        samples.push(process.memoryUsage().heapUsed);
+      }
+    }
+    assert.equal(site.events().length, 1);
+    assert.equal(h.warnings.length, 1);
+    assert.match(h.warnings[0], /^Kirara queue: depth=127 bytes=\d+ discarded=1 paused=false$/);
+    assertNoPrivateValues(h.warnings.join(" "), "overload log");
+    gate.resolve();
+    await h.hooks.get("gateway_stop")({});
+    const events = site.events().map(e => e.json).filter(e => e.hook !== "gateway_stop");
+    assert.equal(events.length, 128);
+    assert.equal(events[0].hook, "message_sending");
+    assert.equal(events.at(-1).hook, "after_tool_call");
+    assert.equal(new Set(events.map(e => e.bridgeEventId)).size, 128);
+    assert.ok(events.at(-1).bridgeEventId.endsWith(":" + (batches * 10000 + 1)));
+    t.diagnostic("tool hooks=" + batches * 10000 + " ordinary deliveries=" + events.length);
+    if (samples.length) {
+      const growth = Math.max(...samples) - Math.min(...samples);
+      t.diagnostic("post-GC heap bytes min=" + Math.min(...samples) + " max=" + Math.max(...samples) + " range=" + growth);
+      assert.ok(growth < 8 * 1024 * 1024);
+    }
+  } finally {
+    gate.resolve();
+    await site.close();
+  }
+});
+
+test("queue: UTF-8 byte cap binds before count cap and a huge event cannot block a peer", async t => {
+  const sent = [];
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.hook !== "gateway_stop") sent.push({ size: Buffer.byteLength(init.body), id: body.nativeAgentId });
+    return Response.json({});
+  });
+  const cfg = siteConfig("https://kirara.ing");
+  cfg.credentialRuntimeInstanceIds["openclaw:" + M.nativeAgent] = "界".repeat(2000);
+  const h = createHarness(cfg);
+  toolBurst(h, 2000);
+  await flushQueue();
+  const bytes = sent.reduce((n, item) => n + item.size, 0);
+  assert.ok(bytes <= 128 * 1024 && bytes > 115 * 1024);
+  assert.ok(sent.length < 128);
+  t.diagnostic("UTF-8 bytes=" + bytes + " events=" + sent.length);
+  sent.length = 0;
+  cfg.credentialRuntimeInstanceIds["openclaw:" + M.nativeAgent] = "界".repeat(50000);
+  const other = createHarness(cfg);
+  toolBurst(other, 1);
+  toolBurst(other, 1, "other");
+  await flushQueue();
+  assert.deepEqual(sent.map(e => e.id), ["other"]);
+});
+
+test("queue: coalesces redundant activity under pressure and protects Agent completion", async t => {
+  const sent = [];
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    sent.push(JSON.parse(init.body));
+    return Response.json({});
+  });
+  const h = createHarness(siteConfig("https://kirara.ing", { shareAssistantMessages: true }));
+  for (let n = 0; n < 1000; n++) h.hooks.get("message_sending")({}, agentCtx());
+  h.hooks.get("message_sending")({}, agentCtx("other"));
+  await flushQueue();
+  assert.equal(sent.length, 65);
+  assert.ok(sent[63].bridgeEventId.endsWith(":1000"));
+  assert.equal(sent[64].nativeAgentId, "other");
+  sent.length = 0;
+  toolBurst(h, 200);
+  void h.hooks.get("agent_end")({ success: false }, agentCtx("other"));
+  toolBurst(h, 500);
+  await flushQueue();
+  assert.equal(sent.length, 128);
+  assert.equal(sent.filter(e => e.hook === "agent_end" && e.nativeAgentId === "other").length, 1);
+});
+
+function queueClock(t, respond) {
+  mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1800000000000 });
+  t.after(() => mock.timers.reset());
+  const double = delayedFetch(respond);
+  t.mock.method(globalThis, "fetch", double.fetch);
+  return double.calls;
+}
+
+for (const mode of ["offline", "503"]) {
+  test("queue: " + mode + " opens circuit after three exhausted events and recovers", async t => {
+    let offline = true;
+    const calls = queueClock(t, () => offline ? (mode === "503" ? { status: 503 } : { fail: true }) : {});
+    const h = slowHarness();
+    toolBurst(h, 1000);
+    await advance(16000, 100);
+    assert.equal(calls.length, 9);
+    assert.equal(new Set(calls.map(e => e.bridgeEventId)).size, 3);
+    toolBurst(h, 10000);
+    await advance(24000);
+    assert.equal(calls.length, 9);
+    offline = false;
+    await advance(5000);
+    toolBurst(h, 2);
+    await advance(1000);
+    assert.equal(calls.length, 11);
+    assert.ok(calls[10].bridgeEventId.endsWith(":11002"));
+  });
+}
+
+test("queue: normal delivery preserves 1000 events in order across two Agents", async t => {
+  const sent = [];
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    sent.push(JSON.parse(init.body));
+    return Response.json({});
+  });
+  const h = createHarness(siteConfig("https://kirara.ing"));
+  for (let i = 0; i < 50; i++) {
+    toolBurst(h, 20, i % 2 ? "other" : M.nativeAgent);
+    await flushQueue();
+  }
+  assert.equal(sent.length, 1000);
+  sent.forEach((e, i) => {
+    assert.ok(e.bridgeEventId.endsWith(":" + (i + 1)));
+    assert.equal(e.nativeAgentId, Math.floor(i / 20) % 2 ? "other" : M.nativeAgent);
+    assert.equal(e.hook, i % 2 ? "after_tool_call" : "before_tool_call");
+  });
+  assert.deepEqual(h.warnings, []);
+});
+
+test("queue: repeated outages reset after success and do not replay stale activity", async t => {
+  let offline = false;
+  const calls = queueClock(t, () => ({ fail: offline }));
+  const h = slowHarness();
+  for (let i = 0; i < 10; i++) {
+    offline = true;
+    const before = calls.length;
+    toolBurst(h, 1000);
+    await advance(16000, 100);
+    assert.equal(calls.length - before, 9);
+    toolBurst(h, 1000);
+    offline = false;
+    await advance(30000);
+    assert.equal(calls.length - before, 9);
+    toolBurst(h, 2);
+    await advance(1000);
+    assert.equal(calls.length - before, 11);
+    assert.ok(calls.at(-1).bridgeEventId.endsWith(":" + (i + 1) * 2002));
+  }
+});
+
+test("queue: screened multi-byte previews count toward the pending byte budget", async t => {
+  const gate = Promise.withResolvers();
+  const events = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (url.endsWith("/reply-consent")) return Response.json({ enabled: true });
+    await gate.promise;
+    events.push(JSON.parse(init.body));
+    return Response.json({});
+  });
+  const h = createHarness(siteConfig("https://kirara.ing", { shareAssistantMessages: true }));
+  h.hooks.get("message_sending")({}, agentCtx());
+  await flushQueue();
+  const messages = [{ role: "assistant", content: "🦊".repeat(280) }];
+  for (let n = 0; n < 200; n++) {
+    await h.hooks.get("agent_end")({ success: true, messages }, agentCtx());
+  }
+  gate.resolve();
+  await flushQueue();
+  const previews = events.filter(e => e.data.messageContent);
+  assert.ok(previews.length > 0 && previews.length < 100);
+  assert.ok(events.length <= 128);
+  assert.ok(events.reduce((n, e) => n + Buffer.byteLength(JSON.stringify(e)), 0) <= 128 * 1024);
+  assert.ok(previews.every(e => e.data.messageContent === messages[0].content));
+  assertNoPrivateValues(h.warnings.join(" "), "preview queue log");
+});
+
+test("queue: aged work expires before another retry and a fresh event can drain", async t => {
+  const calls = queueClock(t, () => ({ delayMs: 60000 }));
+  const h = slowHarness();
+  toolBurst(h, 1000);
+  await advance(73000, 100);
+  assert.equal(new Set(calls.map(e => e.bridgeEventId)).size, 2);
+  assert.ok(calls.length <= 6);
+  toolBurst(h, 1);
+  await advance(200);
+  assert.ok(calls.at(-1).bridgeEventId.endsWith(":1001"));
+});
+
+test("queue: shutdown cancels saturated backlog and no later requests escape", async t => {
+  const calls = queueClock(t, () => ({ delayMs: 60000 }));
+  const h = slowHarness();
+  toolBurst(h, 20000);
+  await advance(500);
+  let stopped = false;
+  void h.hooks.get("gateway_stop")({}).then(() => { stopped = true; });
+  await advance(8250);
+  assert.equal(stopped, true);
+  assert.ok(calls.some(e => e.hook === "gateway_stop"));
+  const before = calls.length;
+  toolBurst(h, 100);
+  await advance(120000, 1000);
+  assert.equal(calls.length, before);
+});
+
+test("queue: slow preview consent is concurrency limited and unpair cancels retained work", async t => {
+  const gate = Promise.withResolvers();
+  const sent = [];
+  let requests = 0;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (url.endsWith("/reply-consent")) {
+      requests++;
+      await gate.promise;
+      return Response.json({ enabled: true });
+    }
+    sent.push(JSON.parse(init.body));
+    return Response.json({});
+  });
+  const h = createHarness(siteConfig("https://kirara.ing", { shareAssistantMessages: true }));
+  const { proxy, counter } = countingMessages();
+  const end = () => h.hooks.get("agent_end")({ success: true, messages: proxy }, agentCtx());
+  void end();
+  // The first delivery must already be waiting on consent before the burst.
+  await flushQueue();
+  assert.equal(requests, 1);
+  assert.equal(sent.length, 0);
+  for (let n = 1; n < 2000; n++) void end();
+  await flushQueue();
+  assert.equal(requests, 4);
+  assert.equal(sent.length, 0);
+  const write = process.stdout.write;
+  try {
+    process.stdout.write = () => true;
+    await h.actions.get("unpair")({ agent: M.nativeAgent });
+  } finally {
+    process.stdout.write = write;
+    gate.resolve();
+  }
+  toolBurst(h, 1, "other");
+  await flushQueue();
+  assert.deepEqual(sent.map(e => e.nativeAgentId), ["other"]);
+  assert.equal(requests, 4);
+  assert.equal(counter.reads, 0);
+});
 
 test("a site that answers after several seconds still receives the event once", async () => {
   mock.timers.enable({ apis: ["setTimeout"] });

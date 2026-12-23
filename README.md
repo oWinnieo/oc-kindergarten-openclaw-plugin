@@ -15,7 +15,7 @@
 
 ```bash
 openclaw plugins install \
-  'git:https://github.com/oWinnieo/oc-kindergarten-openclaw-plugin.git#v0.6.0-beta.6' \
+  'git:https://github.com/oWinnieo/oc-kindergarten-openclaw-plugin.git#v0.6.0-beta.7' \
   --force
 openclaw plugins enable kirara
 ```
@@ -90,7 +90,11 @@ openclaw kirara apply
 
 每个凭据记住它配对时的站点，不会发往其他站点；更换站点后请重新配对。beta.3 及更早配对的凭据没有这条记录，只会发往 Kirara 站点，并在下次 Gateway 启动时记下当前站点。旧地址 `kindergarten-dev.rococo.dev` / `kindergarten.rococo.dev` 仍会改写为 `dev.kirara.ing` / `kirara.ing`。
 
-日志只记录错误类别和次数，不记录请求、响应、原始错误或本机配置。本机 `unpair` 或 Gateway 停止后，排队中的事件和重试不会再发送。
+网络拥堵时，教室可能跳过部分中间状态。每个 Gateway 的发送队列最多保留 128 条事件，按 UTF-8 JSON 估算的总预算为 128 KiB，包含正在发送的事件和为可选预览预留的空间。队列繁忙时合并相邻的重复状态，优先丢弃较早的工具与消息活动。入队超过 60 秒的普通事件不再发送或重试。
+
+连续 3 条普通事件因网络故障等原因用完重试次数后，插件清空待发的普通状态，暂停普通上报 30 秒，之后从新事件恢复。离开教室的通知单独发送，Gateway 关闭最多等待 8 秒。预览授权查询繁忙时可跳过本次预览。
+
+日志会记录错误类别、次数和队列统计，不记录请求、响应、原始错误或本机配置。本机 `unpair` 或 Gateway 停止后，排队中的事件和重试不会再发送。
 
 ## Upgrade
 
@@ -98,7 +102,7 @@ openclaw kirara apply
 
 ```bash
 openclaw plugins install \
-  'git:https://github.com/oWinnieo/oc-kindergarten-openclaw-plugin.git#v0.6.0-beta.6' \
+  'git:https://github.com/oWinnieo/oc-kindergarten-openclaw-plugin.git#v0.6.0-beta.7' \
   --force
 openclaw kirara apply
 openclaw kirara status

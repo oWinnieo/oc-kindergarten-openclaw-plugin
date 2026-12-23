@@ -104,7 +104,7 @@ const DISCOVER_PATH = "/api/runtime/agents/discover";
 const CONSENT_PATH = "/api/runtime/reply-consent";
 const DEFAULT_AGENT_ID = "agent-scout";
 const BRIDGE_ADAPTER_VERSION = "2.4.0";
-const PLUGIN_VERSION = "0.6.0-beta.6";
+const PLUGIN_VERSION = "0.6.0-beta.7";
 const PROVIDER = "openclaw";
 const PLUGIN_ID = "kirara";
 const LEGACY_PLUGIN_ID = "oc-kindergarten-bridge";
@@ -128,6 +128,15 @@ const RUN_SETTLE_MS = 10_000;
 // 30 seconds or more, so a failed run waits longer before it counts as ended.
 const RUN_SETTLE_AFTER_ERROR_MS = 45_000;
 const PREVIEW_MAX_CODE_POINTS = 280;
+// Per Gateway, including the item being sent. Bytes refer to UTF-8 JSON,
+// not JS object overhead. A JSON escape can use six bytes per code point.
+const MAX_EVENTS = 128;
+const MAX_EVENT_BYTES = 128 * 1024;
+const PREVIEW_RESERVE = PREVIEW_MAX_CODE_POINTS * 6 + 32;
+const MAX_PREVIEW_CHECKS = 4;
+const EVENT_TTL_MS = 60_000;
+const FAILURE_THRESHOLD = 3;
+const COOLDOWN_MS = 30_000;
 // Many hosts reach Kirara over slow cross-border links where one request can
 // take several seconds, so each attempt gets 10 s and retries back off.
 const DELIVERY_TIMEOUT_MS = 10_000;
@@ -1111,7 +1120,58 @@ const plugin = {
     };
     const warnedPendingAgentIds = new Set<string>();
     let bridgeSequence = 0;
-    let deliveryQueue = Promise.resolve();
+    type Delivery = {
+      payload: Record<string, unknown>;
+      nativeAgentId?: string;
+      preview?: Promise<string | undefined>;
+      presenceAttempt: number;
+      expires: number;
+      bytes: number;
+      activity: boolean;
+      finish?: () => void;
+    };
+    const pending: Delivery[] = [];
+    let active: Delivery | undefined;
+    let sending: AbortController | undefined;
+    let drain: Promise<void> | undefined;
+    let reserved = 0;
+    let dropped = 0;
+    let nextWarning = 0;
+    let consecutiveFailures = 0;
+    let pausedUntil = 0;
+    let previewChecks = 0;
+    const depth = () => pending.length + (active ? 1 : 0);
+    const replaceable = (kind: unknown) =>
+      kind === "before_tool_call" || kind === "after_tool_call" ||
+      kind === "message_sending" || kind === "message_sent";
+    const cooling = () => Date.now() < pausedUntil;
+    const discard = () => {
+      dropped++;
+      if (Date.now() < nextWarning) return;
+      nextWarning = Date.now() + COOLDOWN_MS;
+      api.logger.warn(
+        "Kirara queue: depth=" + depth() + " bytes=" + reserved +
+        " discarded=" + dropped + " paused=" + cooling(),
+      );
+    };
+    const removePending = (index: number) => {
+      const [item] = pending.splice(index, 1);
+      if (!item) return;
+      reserved -= item.bytes;
+      item.finish?.();
+      discard();
+    };
+    const cancelFor = (id?: string) => {
+      for (let i = pending.length - 1; i >= 0; i--) {
+        if (id === undefined || pending[i]?.nativeAgentId === id) removePending(i);
+      }
+      if (id === undefined || active?.nativeAgentId === id) sending?.abort();
+      if (id === undefined) clearPresenceRetries();
+      else {
+        clearTimeout(presenceRetryTimers.get(id));
+        presenceRetryTimers.delete(id);
+      }
+    };
     let currentGatewayActivation = gatewayActivationState(ownConfig);
 
     const credentialOriginOk = (key: string): boolean =>
@@ -1228,6 +1288,7 @@ const plugin = {
       payload: Record<string, unknown>,
       bearerToken?: string,
       stillAuthorized?: () => boolean,
+      cancellation?: AbortSignal,
     ): Promise<Record<string, unknown>> => {
       let lastError: unknown;
       // While the Gateway stops, everything still queued uses the short limits.
@@ -1244,6 +1305,8 @@ const plugin = {
             delete data.messageContent;
           }
         }
+        // Consent can take seconds. Recheck expiry and binding before sending.
+        if (stillAuthorized && !stillAuthorized()) throw new DeliveryCancelled();
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), attemptTimeoutMs);
         try {
@@ -1257,7 +1320,9 @@ const plugin = {
                 : {}),
             },
             body: JSON.stringify(payload),
-            signal: controller.signal,
+            signal: cancellation
+              ? AbortSignal.any([controller.signal, cancellation])
+              : controller.signal,
           });
           const responseText = await readResponseText(response, controller);
           if (!responseText) return {};
@@ -1268,6 +1333,7 @@ const plugin = {
             return {};
           }
         } catch (error) {
+          if (cancellation?.aborted) throw new DeliveryCancelled();
           if (error instanceof ResponseTooLargeError) throw error;
           lastError = error;
           if (
@@ -1377,6 +1443,7 @@ const plugin = {
           };
         },
       });
+      cancelFor(nativeAgentId);
       credentials.set(key, scopedToken);
       credentialRuntimeInstanceIds.set(key, pairedRuntimeInstanceId);
       credentialOrigins.set(key, pairedOrigin);
@@ -1457,6 +1524,7 @@ const plugin = {
         },
       });
       if (!merged) return { summary, changed: false };
+      cancelFor();
       applyConfig(merged);
       currentGatewayActivation = nextGatewayActivation.state;
       return { summary: { ...summary, migration: "migrated" as const }, changed: true };
@@ -1828,65 +1896,158 @@ const plugin = {
       presenceRetryTimers.set(key, timer);
     };
 
+    const deliver = async (item: Delivery, signal?: AbortSignal) => {
+      const { payload, nativeAgentId, preview, presenceAttempt, expires } = item;
+      try {
+        if (!accepting || signal?.aborted) return;
+        if (!endpoints) {
+          warnOnce(
+            "endpoint",
+            `Kirara skipped delivery: ${ENDPOINT_PROBLEM_TEXT[endpointProblem ?? "invalid_url"]}.`,
+          );
+          return;
+        }
+        const target = endpoints.events;
+        const delivery = await resolveDelivery(nativeAgentId);
+        if (!delivery || signal?.aborted) return;
+        const event: Record<string, unknown> = delivery.instanceId
+          ? { ...payload, runtimeInstanceId: delivery.instanceId }
+          : { ...payload };
+        // The queue holds only the finished preview string, never messages.
+        const messageContent = preview ? await preview : undefined;
+        if (messageContent) {
+          event.data = { ...(event.data as Record<string, unknown>), messageContent };
+        }
+        const response = await postTo(
+          target,
+          event,
+          delivery.token,
+          () => !signal?.aborted && Date.now() < expires &&
+            deliveryStillAuthorized(nativeAgentId, delivery.token),
+          signal,
+        );
+        if (signal?.aborted) return;
+        if (item.activity) consecutiveFailures = 0;
+        if (
+          nativeAgentId &&
+          (response.ignored === "pending_binding" ||
+            response.ignored === "revoked_binding")
+        ) {
+          if (!warnedPendingAgentIds.has(nativeAgentId)) {
+            warnedPendingAgentIds.add(nativeAgentId);
+            api.logger.warn(
+              `Kirara bridge waiting for server binding: ${nativeAgentId}`,
+            );
+          }
+        } else if (nativeAgentId) {
+          warnedPendingAgentIds.delete(nativeAgentId);
+        }
+      } catch (error) {
+        if (error instanceof DeliveryCancelled || signal?.aborted) {
+          discard();
+          return;
+        }
+        // Only endpoint availability failures should silence other Agents.
+        const transient = !(error instanceof ResponseTooLargeError) &&
+          (!(error instanceof HttpResponseError) || error.status >= 500 ||
+            error.status === 408 || error.status === 429);
+        if (item.activity && !transient) consecutiveFailures = 0;
+        if (item.activity && transient && ++consecutiveFailures >= FAILURE_THRESHOLD) {
+          pausedUntil = Date.now() + COOLDOWN_MS;
+          for (let i = pending.length - 1; i >= 0; i--) {
+            if (pending[i]?.activity) removePending(i);
+          }
+        }
+        if (payload.hook === "gateway_start" && !(error instanceof ResponseTooLargeError)) {
+          schedulePresenceRetry(payload, nativeAgentId, presenceAttempt);
+        }
+        deliveryFailures += 1;
+        api.logger.warn(
+          `Kirara bridge delivery failed: ${errorCategory(error)} (failed deliveries since start: ${deliveryFailures})`,
+        );
+      }
+    };
+
+    // A single worker owns the in-flight reservation. There is no promise
+    // chain per hook, and eviction releases the queued payload immediately.
+    const drainEvents = async () => {
+      while (pending.length) {
+        const item = pending.shift()!;
+        active = item;
+        sending = new AbortController();
+        try {
+          if (Date.now() >= item.expires || (item.activity && cooling())) discard();
+          else await deliver(item, sending.signal);
+        } finally {
+          reserved -= item.bytes;
+          active = undefined;
+          sending = undefined;
+          item.finish?.();
+        }
+      }
+      drain = undefined;
+    };
+
     const enqueue = (
       payload: Record<string, unknown>,
       nativeAgentId?: string,
       preview?: Promise<string | undefined>,
       presenceAttempt = 0,
-    ): Promise<void> => {
-      const deliver = async () => {
-          if (!accepting) return;
-          if (!endpoints) {
-            warnOnce(
-              "endpoint",
-              `Kirara skipped delivery: ${ENDPOINT_PROBLEM_TEXT[endpointProblem ?? "invalid_url"]}.`,
-            );
-            return;
-          }
-          const target = endpoints.events;
-          const delivery = await resolveDelivery(nativeAgentId);
-          if (!delivery) return;
-          const event: Record<string, unknown> = delivery.instanceId
-            ? { ...payload, runtimeInstanceId: delivery.instanceId }
-            : { ...payload };
-          // The queue holds only the finished preview string, never messages.
-          const messageContent = preview ? await preview : undefined;
-          if (messageContent) {
-            event.data = { ...(event.data as Record<string, unknown>), messageContent };
-          }
-          const response = await postTo(target, event, delivery.token, () =>
-            deliveryStillAuthorized(nativeAgentId, delivery.token),
-          );
-          if (
-            nativeAgentId &&
-            (response.ignored === "pending_binding" ||
-              response.ignored === "revoked_binding")
-          ) {
-            if (!warnedPendingAgentIds.has(nativeAgentId)) {
-              warnedPendingAgentIds.add(nativeAgentId);
-              api.logger.warn(
-                `Kirara bridge waiting for server binding: ${nativeAgentId}`,
-              );
-            }
-          } else if (nativeAgentId) {
-            warnedPendingAgentIds.delete(nativeAgentId);
-          }
-      };
-      const onFailure = (error: unknown) => {
-          if (error instanceof DeliveryCancelled) return;
-          if (payload.hook === "gateway_start" && !(error instanceof ResponseTooLargeError)) {
-            schedulePresenceRetry(payload, nativeAgentId, presenceAttempt);
-          }
-          deliveryFailures += 1;
-          api.logger.warn(
-            `Kirara bridge delivery failed: ${errorCategory(error)} (failed deliveries since start: ${deliveryFailures})`,
-          );
-      };
-      // Leave events go out at once, side by side, so every Agent gets one
-      // within the stop budget; the server orders events by observedAt.
-      if (payload.hook === "gateway_stop") return deliver().catch(onFailure);
-      deliveryQueue = deliveryQueue.then(deliver).catch(onFailure);
-      return deliveryQueue;
+    ): Promise<void> | undefined => {
+      if (!accepting) return;
+      const hook = payload.hook;
+      const activity = hook !== "gateway_start" && hook !== "gateway_stop";
+      if (hook === "gateway_stop") {
+        // Independent leave requests share the existing shutdown deadline.
+        return deliver({ payload, nativeAgentId, activity, presenceAttempt,
+          expires: Date.now() + STOP_DELIVERY_BUDGET_MS, bytes: 0 });
+      }
+      if (stopping || (activity && cooling())) {
+        discard();
+        return;
+      }
+      const instanceId = nativeAgentId
+        ? credentialRuntimeInstanceIds.get(credentialKey(nativeAgentId)) ?? runtimeInstanceId
+        : undefined;
+      // Reserve room for the runtime ID field (including a generated UUID)
+      // and a fully escaped preview before accepting a pending consent check.
+      const bytes = Buffer.byteLength(JSON.stringify(payload)) +
+        (nativeAgentId ? Buffer.byteLength(JSON.stringify(instanceId ?? "")) + 64 : 0) +
+        (preview ? PREVIEW_RESERVE : 0);
+      if (bytes > MAX_EVENT_BYTES) {
+        discard();
+        return;
+      }
+      const now = Date.now();
+      while (pending[0] && pending[0].expires <= now) removePending(0);
+      // Under pressure collapse only equivalent consecutive activity, never
+      // distinct tool phases, Agents, run boundaries or final previews.
+      const last = pending.at(-1)?.payload;
+      if (last && replaceable(hook) && (depth() >= MAX_EVENTS / 2 || reserved >= MAX_EVENT_BYTES / 2) &&
+          last.hook === hook && last.nativeAgentId === payload.nativeAgentId &&
+          last.classroomAgentId === payload.classroomAgentId &&
+          JSON.stringify(last.data) === JSON.stringify(payload.data)) {
+        removePending(pending.length - 1);
+      }
+      while (depth() >= MAX_EVENTS || reserved + bytes > MAX_EVENT_BYTES) {
+        let i = pending.findIndex(entry => replaceable(entry.payload.hook));
+        if (i < 0 && !replaceable(hook)) i = pending.findIndex(entry => entry.activity);
+        if (i < 0) {
+          discard();
+          return;
+        }
+        removePending(i);
+      }
+      const item: Delivery = { payload, nativeAgentId, preview, presenceAttempt, activity,
+        bytes, expires: now + EVENT_TTL_MS };
+      // gateway_start awaits completion. Ordinary hooks never wait for the network.
+      const done = activity ? undefined : new Promise<void>((resolve) => {
+        item.finish = resolve;
+      });
+      pending.push(item);
+      reserved += bytes;
+      drain ??= Promise.resolve().then(drainEvents);
+      return done;
     };
 
     const nextBridgeEventId = () => {
@@ -2091,7 +2252,7 @@ const plugin = {
         },
         token,
       );
-      if (!allowed) return undefined;
+      if (!allowed || !accepting || credentials.get(key) !== token) return undefined;
       return replyPreview(messages);
     };
 
@@ -2497,6 +2658,7 @@ const plugin = {
                 };
               },
             });
+            cancelFor(nativeAgentId);
             credentials.delete(key);
             credentialRuntimeInstanceIds.delete(key);
             credentialOrigins.delete(key);
@@ -2528,6 +2690,8 @@ const plugin = {
     api.on("gateway_start", async () => {
       accepting = true;
       stopping = false;
+      consecutiveFailures = 0;
+      pausedUntil = 0;
       clearPresenceRetries();
       if (legacyPluginEnabled) api.logger.warn(LEGACY_PLUGIN_WARNING);
       if (startupLegacyPlan.state === "available") api.logger.info(LEGACY_IMPORT_HINT);
@@ -2611,9 +2775,15 @@ const plugin = {
         if (run) dropRun(run);
         const success = event.success === true;
         const observedAt = new Date().toISOString();
-        const preview = success
-          ? previewFor(event.messages, run?.context ?? context, observedAt)
-          : undefined;
+        // Limit concurrent consent requests retaining references to host messages.
+        let preview: Promise<string | undefined> | undefined;
+        if (success && accepting && !stopping && !cooling() && previewChecks < MAX_PREVIEW_CHECKS &&
+            depth() < MAX_EVENTS && reserved + PREVIEW_RESERVE <= MAX_EVENT_BYTES) {
+          previewChecks++;
+          preview = previewFor(event.messages, run?.context ?? context, observedAt)
+            .catch(() => undefined)
+            .finally(() => { previewChecks--; });
+        }
         void emit(
           "agent_end",
           run?.context ?? context,
@@ -2655,7 +2825,7 @@ const plugin = {
       const leaving = identities.map((identity) => emit("gateway_stop", {}, {}, identity));
       let budget: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
-        Promise.all([...leaving, deliveryQueue]),
+        Promise.all([...leaving, drain]),
         new Promise<void>((resolve) => {
           budget = setTimeout(resolve, STOP_DELIVERY_BUDGET_MS);
           budget.unref?.();
@@ -2663,6 +2833,7 @@ const plugin = {
       ]);
       clearTimeout(budget);
       accepting = false;
+      cancelFor();
     });
   },
 };
