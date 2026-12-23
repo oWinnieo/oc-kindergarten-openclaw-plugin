@@ -97,7 +97,19 @@ Requests time out after 10 s (consent: 8 s; 3 s while the Gateway stops) and are
 retried at most twice, after 1 s and 3 s. An undelivered Gateway start is sent
 again after 30 s and 2 min with the same event ID. On Gateway stop the leave events
 are sent side by side and the plugin waits at most 8 s.
-Logs contain an error category and a failure count, never request or response
+
+The serial event queue includes the in-flight delivery. It accepts at most
+128 events with a combined 128 KiB UTF-8 JSON budget. Reservations include the
+runtime ID and the maximum escaped preview size. JavaScript object overhead is
+separate. Under pressure the plugin coalesces consecutive matching activity
+and evicts older tool and message events first. It checks the 60-second age
+limit before delivery and retries. After three consecutive transient failures
+exhaust retries, ordinary activity is discarded for 30 seconds. Gateway presence
+uses its own retry policy. Leave events bypass the queue. Up to four initial
+preview consent checks may run concurrently. When busy, the plugin can omit
+a preview or drop an update to keep pending work bounded.
+
+Logs contain error categories, counts and queue statistics, never request or response
 bodies, raw errors or local configuration. After a local `unpair`, a re-pair or
 Gateway stop, queued events and pending retries for the old credential are not
 sent. Revoking an Agent on the website is separate from a local `unpair`.
