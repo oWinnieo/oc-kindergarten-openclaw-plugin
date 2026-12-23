@@ -32,7 +32,7 @@ const DISCOVER_PATH = "/api/runtime/agents/discover";
 const CONSENT_PATH = "/api/runtime/reply-consent";
 const DEFAULT_AGENT_ID = "agent-scout";
 const BRIDGE_ADAPTER_VERSION = "2.4.0";
-const PLUGIN_VERSION = "0.6.0-beta.5";
+const PLUGIN_VERSION = "0.6.0-beta.6";
 const PROVIDER = "openclaw";
 const PLUGIN_ID = "kirara";
 const LEGACY_PLUGIN_ID = "oc-kindergarten-bridge";
@@ -250,6 +250,51 @@ function toolCategory(toolName) {
     }
     return "execute";
 }
+// Kirara returns small JSON acknowledgements, pairing data and consent flags.
+// Bound the bytes delivered by fetch after decompression, even without a length.
+const MAX_RESPONSE_BYTES = 64 * 1024;
+class ResponseTooLargeError extends Error {
+    constructor() {
+        super("Kirara response exceeded the 64 KiB limit.");
+    }
+}
+async function readResponseText(response, controller) {
+    if (!response.ok || response.redirected) {
+        void response.body?.cancel().catch(() => { });
+        controller.abort();
+        throw new HttpResponseError(response.status);
+    }
+    if (!response.body)
+        return "";
+    const reader = response.body.getReader();
+    try {
+        if (Number(response.headers.get("content-length")) > MAX_RESPONSE_BYTES) {
+            throw new ResponseTooLargeError();
+        }
+        // Copy into a bounded buffer so small chunks cannot retain large backing stores.
+        const bytes = new Uint8Array(MAX_RESPONSE_BYTES);
+        let used = 0;
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done)
+                break;
+            if (value.byteLength > MAX_RESPONSE_BYTES - used) {
+                throw new ResponseTooLargeError();
+            }
+            bytes.set(value, used);
+            used += value.byteLength;
+        }
+        return new TextDecoder().decode(bytes.subarray(0, used));
+    }
+    catch (error) {
+        void reader.cancel().catch(() => { });
+        controller.abort();
+        throw error;
+    }
+    finally {
+        reader.releaseLock();
+    }
+}
 class HttpResponseError extends Error {
     status;
     constructor(status) {
@@ -289,6 +334,8 @@ function safeOperationalError(error) {
 }
 // Log lines carry only a category, never bodies or raw error text.
 function errorCategory(error) {
+    if (error instanceof ResponseTooLargeError)
+        return "response_too_large";
     if (error instanceof HttpResponseError) {
         return error.status >= 500 ? "http_5xx" : `http_${error.status}`;
     }
@@ -881,6 +928,7 @@ const plugin = {
                 return false;
             }
             try {
+                const controller = new AbortController();
                 const response = await fetch(endpoints.consent, {
                     method: "POST",
                     headers: { "content-type": "application/json", authorization: "Bearer " + token },
@@ -892,11 +940,9 @@ const plugin = {
                     }),
                     redirect: "error",
                     cache: "no-store",
-                    signal: AbortSignal.timeout(CONSENT_TIMEOUT_MS),
+                    signal: AbortSignal.any([controller.signal, AbortSignal.timeout(CONSENT_TIMEOUT_MS)]),
                 });
-                if (!response.ok || response.redirected)
-                    return false;
-                const body = await response.json();
+                const body = JSON.parse(await readResponseText(response, controller));
                 if (typeof body !== "object" || body === null || Array.isArray(body))
                     return false;
                 const answer = body;
@@ -946,21 +992,20 @@ const plugin = {
                         body: JSON.stringify(payload),
                         signal: controller.signal,
                     });
-                    const responseText = await response.text();
-                    if (!response.ok) {
-                        throw new HttpResponseError(response.status);
-                    }
+                    const responseText = await readResponseText(response, controller);
                     if (!responseText)
                         return {};
                     try {
                         const parsed = JSON.parse(responseText);
-                        return typeof parsed === "object" && parsed !== null ? parsed : {};
+                        return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? parsed : {};
                     }
                     catch {
                         return {};
                     }
                 }
                 catch (error) {
+                    if (error instanceof ResponseTooLargeError)
+                        throw error;
                     lastError = error;
                     if (error instanceof HttpResponseError &&
                         error.status >= 400 &&
@@ -1491,7 +1536,7 @@ const plugin = {
             const onFailure = (error) => {
                 if (error instanceof DeliveryCancelled)
                     return;
-                if (payload.hook === "gateway_start") {
+                if (payload.hook === "gateway_start" && !(error instanceof ResponseTooLargeError)) {
                     schedulePresenceRetry(payload, nativeAgentId, presenceAttempt);
                 }
                 deliveryFailures += 1;

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0-beta.6 (2026-12-23)
+
+- Limit HTTP response bodies to 64 KiB and abort oversized responses, including streamed responses without a declared size.
+- Keep build tools in the development workspace. The ClawHub archive uses the existing OpenClaw host and retains the supported version range.
+- The event format, privacy settings and minimum OpenClaw version are unchanged from beta.5.
+
 ## 0.6.0-beta.5 (2026-12-22)
 
 Works with the same Kirara server as beta.4; the event format is unchanged.

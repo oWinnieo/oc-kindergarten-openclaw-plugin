@@ -60,6 +60,11 @@ local operator, and then HTTPS or HTTP on localhost only. URLs with user info,
 a query string or a fragment, a `pairingEndpoint` on another site, and
 redirects are refused.
 
+All four requests below limit responses to 64 KiB. The plugin rejects an
+oversized Content-Length before reading and counts bytes after decompression
+as it reads. It cancels oversized responses and discards HTTP error bodies
+without parsing them. If the consent check fails, reply previews stay off.
+
 | Request | When | Body |
 | --- | --- | --- |
 | `POST /api/runtime/enrollments/pair` | `pair` | one-time code, provider, Agent ID, runtime instance ID, plugin version, profile draft |
